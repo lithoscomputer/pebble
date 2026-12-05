@@ -12,13 +12,13 @@ publish = false
 lithos-llm = { git = "https://github.com/lithoscomputer/lithos-llm", branch = "main", default-features = false }
 # sandbox-driver: the sandbox provider layer `pebble_coding_agent::sandbox_driver`
 # adapts to the `Environment` contract, behind the `sandbox-driver` feature.
-# Freeze the old sandbox API at tag v2 for this workspace and downstream users.
+# Freeze the old sandbox API at tag v2.1 for this workspace and downstream users.
 # Fabro, Petri, and Pebble must all use this exact rev so Cargo has one source.
 # Lift the manifest pin and workflow safeguards together when all three move
 # to the new API; see .github/workflows/internal-deps.yml.
-sandbox-driver = { git = "https://github.com/lithoscomputer/sandbox-driver", rev = "0a073809773b0ae007b316973d8c0993ca6a5d21" }
-sandbox-driver-host = { git = "https://github.com/lithoscomputer/sandbox-driver", rev = "0a073809773b0ae007b316973d8c0993ca6a5d21" }
-sandbox-driver-testing = { git = "https://github.com/lithoscomputer/sandbox-driver", rev = "0a073809773b0ae007b316973d8c0993ca6a5d21" }
+sandbox-driver = { git = "https://github.com/lithoscomputer/sandbox-driver", rev = "1da4959f6890a1c80adaef5240d333110d5b89f6" }
+sandbox-driver-host = { git = "https://github.com/lithoscomputer/sandbox-driver", rev = "1da4959f6890a1c80adaef5240d333110d5b89f6" }
+sandbox-driver-testing = { git = "https://github.com/lithoscomputer/sandbox-driver", rev = "1da4959f6890a1c80adaef5240d333110d5b89f6" }
 async-trait = "0.1.89"
 futures-util = "0.3.32"
 serde = { version = "1.0.228", features = ["derive"] }
