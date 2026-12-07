@@ -562,7 +562,9 @@ impl Files for ScriptedSandbox {
             let parts: Vec<_> = relative.split('/').collect();
             let levels = parts.len().min((depth as usize).saturating_add(1));
             for index in 0..levels {
-                let entry_path = format!("{prefix}{}", parts[..=index].join("/"));
+                // Named by its path below the listed directory, as the
+                // driver's providers name it.
+                let entry_path = parts[..=index].join("/");
                 let (kind, size) = if index + 1 == parts.len() {
                     (FileKind::File, bytes.len() as u64)
                 } else {

@@ -26,12 +26,13 @@
 //!   applies the driver's [`OutputSanitizer`] to the output it shows);
 //! - grep and file walks (the derived search, run as commands);
 //! - platform information (`uname -sr` at [`SandboxEnvironment::attach`]);
-//! - command output on errors ([`CommandFailure`]);
 //! - whether a handle can route ports (the descriptor's `ports`, passed to
 //!   [`port_routes`]).
 //!
 //! Exists, rename and remove are run as commands in [`SandboxEnvironment`]
-//! too, but they stay there: the library leaves them to its clients.
+//! too, but they stay there: the library leaves them to its clients. The
+//! adapter's own commands fail with the driver's [`CommandFailure`], whose
+//! output tail [`display_for_log`] renders.
 //!
 //! [`Environment`]: crate::environment::Environment
 //! [`Redactor`]: crate::extensions::Redactor
@@ -47,11 +48,11 @@ mod search;
 #[cfg(any(test, feature = "sandbox-driver-test-util"))]
 pub mod test_support;
 
-pub use sandbox_driver::{OutputSanitization, OutputSanitizer};
+pub use sandbox_driver::{CommandFailure, OutputSanitization, OutputSanitizer};
 
 pub use self::environment::SandboxEnvironment;
 pub use self::exec::{
-    BASH_ENV_VAR, CommandFailure, DEFAULT_RETAINED_OUTPUT_BYTES, DEFAULT_STOP_GRACE, ExecResult,
+    BASH_ENV_VAR, DEFAULT_RETAINED_OUTPUT_BYTES, DEFAULT_STOP_GRACE, ExecResult,
     ExecStreamingResult, SandboxExec, bash_source, command_termination, program_exit_code,
     redacted_output_tail, stdin_bytes,
 };

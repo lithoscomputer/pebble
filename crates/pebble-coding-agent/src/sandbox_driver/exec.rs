@@ -69,8 +69,9 @@ pub const DEFAULT_STOP_GRACE: Duration = Duration::from_secs(2);
 /// command cannot exhaust memory.
 pub const DEFAULT_RETAINED_OUTPUT_BYTES: usize = DEFAULT_CAPTURE_BYTES;
 
-/// Bash sources the file this names before a `-c` script; the policy blanks
-/// it for every shell script.
+/// Bash sources the file this names before a `-c` script. [`ExecSpec::bash`]
+/// blanks it, and the driver's providers keep it blank for `bash -c` whatever
+/// the caller's env says.
 pub const BASH_ENV_VAR: &str = "BASH_ENV";
 
 /// The script of a spec [`ExecSpec::bash`] built: `bash -c <script>`.
@@ -336,42 +337,33 @@ impl<'a> SandboxExec<'a> {
         if spec.working_directory.is_none() {
             spec.working_directory.clone_from(&self.working_dir);
         }
-        // Parity gap: `ExecSpec::bash` starts with a blank `BASH_ENV`, but a
-        // caller's env is added after it, and Host starts every command
-        // under a `/bin/bash -c` sentinel that sources a `BASH_ENV` the spec
-        // passes. Blanking it again keeps a caller's startup file from
-        // running ahead of the script.
-        // TODO: drop this once sandbox-driver#100 (Host blanks
-        // `BASH_ENV` for every command) merges.
-        if bash_source(&spec).is_some() {
-            spec.env.insert(BASH_ENV_VAR.to_string(), String::new());
-        }
         let deadline = spec.timeout_ms.take().map(Duration::from_millis);
         (spec, deadline)
     }
 
-    /// Runs `spec` for output the adapter parses: raw, under the provider's
-    /// own deadline (no stop grace), in the policy's working directory, and
-    /// whole: a capture that lost or omitted output is [`IncompleteOutput`],
-    /// so a short read is an error and not a wrong answer.
-    ///
-    /// [`IncompleteOutput`]: sandbox_driver::IncompleteOutput
-    pub(super) async fn run_for_parsing(
-        &self,
-        mut spec: ExecSpec,
-    ) -> Result<ExecResult, ParseError> {
+    /// Runs one of the adapter's own commands: raw, under the provider's own
+    /// deadline (no stop grace), in the policy's working directory. A
+    /// failure is reported with the driver's
+    /// [`CommandFailure`](sandbox_driver::CommandFailure), which keeps
+    /// the capture's output tails.
+    pub(super) async fn capture(&self, mut spec: ExecSpec) -> Result<Captured, DriverError> {
         if spec.working_directory.is_none() {
             spec.working_directory.clone_from(&self.working_dir);
         }
-        if bash_source(&spec).is_some() {
-            spec.env.insert(BASH_ENV_VAR.to_string(), String::new());
-        }
-        let captured = run_captured(self.sandbox, spec)
+        run_captured(self.sandbox, spec).await
+    }
+
+    /// [`Self::capture`] for output the adapter parses, which must be whole:
+    /// a capture that lost or omitted output is [`IncompleteOutput`], so a
+    /// short read is an error and not a wrong answer.
+    ///
+    /// [`IncompleteOutput`]: sandbox_driver::IncompleteOutput
+    pub(super) async fn run_for_parsing(&self, spec: ExecSpec) -> Result<Captured, ParseError> {
+        self.capture(spec)
             .await
             .map_err(ParseError::Driver)?
             .into_complete()
-            .map_err(ParseError::Incomplete)?;
-        Ok(raw_result(captured))
+            .map_err(ParseError::Incomplete)
     }
 
     fn to_result(
@@ -430,25 +422,6 @@ impl<'a> SandboxExec<'a> {
 pub(super) enum ParseError {
     Driver(DriverError),
     Incomplete(sandbox_driver::IncompleteOutput),
-}
-
-/// A capture read as is, without sanitization.
-fn raw_result(captured: Captured) -> ExecResult {
-    let Captured {
-        outcome,
-        stdout,
-        stderr,
-        duration,
-        ..
-    } = captured;
-    ExecResult {
-        termination: outcome.termination,
-        exit_code: outcome.exit_code,
-        signal: outcome.signal,
-        stdout: stdout.bytes,
-        stderr: stderr.bytes,
-        duration,
-    }
 }
 
 fn duration_ms(duration: Duration) -> u64 {
@@ -523,40 +496,6 @@ fn sanitizing_sink(live: Arc<Mutex<LiveOutput>>, sink: Option<OutputSink>) -> Ou
             _ => Box::pin(future::ready(Ok(()))),
         }
     })
-}
-
-/// A command that ran and failed, kept with the output it left behind.
-///
-/// Parity gap: the old driver's `Error::Exec(ExecFailure)` carried this, and
-/// [`display_for_log`](super::display_for_log) rendered its output tail. The
-/// new driver's errors carry no command output, so the adapter's own derived
-/// operations (file, search) fail with this instead, and the log rendering
-/// reads it from any error chain.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("{label} failed ({termination:?}, exit code {exit_code:?})")]
-pub struct CommandFailure {
-    /// What the command was for, such as `grep`; never the command itself.
-    pub label:       String,
-    pub termination: Termination,
-    pub exit_code:   Option<i32>,
-    pub stdout:      Vec<u8>,
-    pub stderr:      Vec<u8>,
-    pub duration:    Duration,
-}
-
-impl CommandFailure {
-    /// The failure a finished `result` describes.
-    #[must_use]
-    pub fn new(label: impl Into<String>, result: ExecResult) -> Self {
-        Self {
-            label:       label.into(),
-            termination: result.termination,
-            exit_code:   result.exit_code,
-            stdout:      result.stdout,
-            stderr:      result.stderr,
-            duration:    result.duration,
-        }
-    }
 }
 
 /// `bytes` as the stream [`ExecControls::stdin`] takes.

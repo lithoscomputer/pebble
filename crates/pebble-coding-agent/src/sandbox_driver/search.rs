@@ -10,9 +10,9 @@
 use std::fmt::Write as _;
 use std::time::Duration;
 
-use sandbox_driver::{ExecControls, ExecSpec};
+use sandbox_driver::{Captured, CommandFailure, ExecControls, ExecSpec};
 
-use super::exec::{CommandFailure, ExecResult, SandboxExec};
+use super::exec::SandboxExec;
 use super::path::shell_quote;
 use crate::environment::{EnvResult, EnvironmentError, EnvironmentErrorKind, GrepOptions};
 
@@ -77,16 +77,16 @@ pub(super) async fn grep(
     }
 
     let result = run(exec, &command, GREP_TIMEOUT).await?;
-    let truncated_at_source = result.exit_code == Some(SIGPIPE_EXIT);
+    let truncated_at_source = result.outcome.exit_code == Some(SIGPIPE_EXIT);
     if !result.success() && !truncated_at_source {
-        if result.exit_code == Some(1) {
+        if result.outcome.exit_code == Some(1) {
             return Ok(Vec::new());
         }
-        return Err(failed("Failed to search file contents", "grep", result));
+        return Err(failed("Failed to search file contents", "grep", &result));
     }
 
     let mut matches = Vec::new();
-    for line in result.stdout_lossy().lines() {
+    for line in String::from_utf8_lossy(&result.stdout.bytes).lines() {
         let parsed = line.split_once('\0').and_then(|(file, rest)| {
             let (number, content) = rest.split_once(':')?;
             Some((file, number.parse::<u64>().ok()?, content))
@@ -96,7 +96,7 @@ pub(super) async fn grep(
             return Err(failed(
                 "Failed to search file contents",
                 "grep output parse",
-                result,
+                &result,
             ));
         };
         matches.push((file.to_string(), line_number, content.to_string()));
@@ -131,13 +131,13 @@ pub(super) async fn walk(exec: &SandboxExec<'_>, base: &str) -> EnvResult<Vec<St
     )
     .await?;
     if result.success() {
-        return Ok(nul_separated(&result.stdout, ""));
+        return Ok(nul_separated(&result.stdout.bytes, ""));
     }
     let result = run(exec, &guarded("find -H . -type f -print0"), WALK_TIMEOUT).await?;
     if !result.success() {
-        return Err(failed("Failed to match files", "walk", result));
+        return Err(failed("Failed to match files", "walk", &result));
     }
-    Ok(nul_separated(&result.stdout, "./"))
+    Ok(nul_separated(&result.stdout.bytes, "./"))
 }
 
 /// The ` && [ ! -L … ]` checks that refuse a symlinked walk root. Relative
@@ -175,7 +175,7 @@ fn nul_separated(stdout: &[u8], strip: &str) -> Vec<String> {
 /// Runs a search command for parsing: raw, since the NUL separators it
 /// parses are control characters the policy would strip, and whole, since a
 /// short read would be a wrong list of matches.
-async fn run(exec: &SandboxExec<'_>, command: &str, timeout: Duration) -> EnvResult<ExecResult> {
+async fn run(exec: &SandboxExec<'_>, command: &str, timeout: Duration) -> EnvResult<Captured> {
     let mut spec = ExecSpec::bash(command);
     spec.timeout_ms = Some(duration_ms(timeout));
     exec.run_for_parsing(spec)
@@ -183,7 +183,7 @@ async fn run(exec: &SandboxExec<'_>, command: &str, timeout: Duration) -> EnvRes
         .map_err(|error| super::environment::parse_error("Failed to run a search", error))
 }
 
-fn failed(message: &str, label: &str, result: ExecResult) -> EnvironmentError {
+fn failed(message: &str, label: &str, result: &Captured) -> EnvironmentError {
     EnvironmentError::with_source(
         EnvironmentErrorKind::Io,
         message,

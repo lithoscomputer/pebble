@@ -1,15 +1,18 @@
 //! A sandbox failure rendered for a log or an error response: the cause
 //! chain, and the redacted tail of the output a failed command left behind.
 //!
-//! Parity gap: the old driver's errors carried that output
-//! (`Error::Exec`, `Error::Git`); the new driver's carry none. The tail now
-//! comes from a [`CommandFailure`] anywhere in the chain, which the adapter's
-//! own commands fail with and an application can wrap its own in.
+//! The driver's errors carry no command output, so the tail comes from the
+//! driver's [`CommandFailure`] anywhere in the chain, which the adapter's own
+//! commands fail with and an application can wrap its own in. The tail is
+//! the failure's raw output, so it is sanitized here as command output is
+//! everywhere else in the adapter.
 
 use std::error::Error as StdError;
 use std::fmt::Write as _;
 
-use super::exec::{CommandFailure, redacted_output_tail};
+use sandbox_driver::{CommandFailure, OutputSanitization};
+
+use super::exec::redacted_output_tail;
 use crate::environment::DEFAULT_EXEC_OUTPUT_TAIL_BYTES;
 use crate::redact::Redactor;
 use crate::types::ExecOutputTail;
@@ -25,12 +28,19 @@ pub fn default_redacted_output_tail(
     let mut current = Some(err);
     while let Some(err) = current {
         if let Some(failure) = err.downcast_ref::<CommandFailure>() {
-            return redacted_output_tail(
-                &String::from_utf8_lossy(&failure.stdout),
-                &String::from_utf8_lossy(&failure.stderr),
+            let text = |bytes: &[u8]| {
+                String::from_utf8_lossy(&OutputSanitization::StripAll.sanitize(bytes)).into_owned()
+            };
+            let mut tail = redacted_output_tail(
+                &text(&failure.stdout_tail.bytes),
+                &text(&failure.stderr_tail.bytes),
                 DEFAULT_EXEC_OUTPUT_TAIL_BYTES,
                 redactor,
-            );
+            )?;
+            // The failure kept only the newest bytes of each stream.
+            tail.stdout_truncated |= failure.stdout_tail.omitted_bytes > 0;
+            tail.stderr_truncated |= failure.stderr_tail.omitted_bytes > 0;
+            return Some(tail);
         }
         current = err.source();
     }
@@ -82,23 +92,27 @@ fn append_tail_for_log(rendered: &mut String, stream: &str, tail: Option<&str>, 
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
-    use sandbox_driver::{Error as DriverError, MutationOutcome, Termination};
+    use sandbox_driver::{
+        Error as DriverError, ExecSpec, MutationOutcome, Termination, run_captured,
+    };
 
     use super::*;
     use crate::redact::NoRedaction;
-    use crate::sandbox_driver::ExecResult;
+    use crate::sandbox_driver::test_support::{MockSandbox, exec_result};
     use crate::sandbox_driver::testing::MaskToken;
 
     const SECRET: &str = "ghs_xK9mZ2vL8nQ5rT1wY4bC7dF0gH3jE6pA";
 
-    fn failed_push(stdout: &str, stderr: &str) -> CommandFailure {
-        let mut result =
-            ExecResult::new(Termination::Exited, Some(128), Duration::from_millis(210));
-        result.stdout = stdout.as_bytes().to_vec();
-        result.stderr = stderr.as_bytes().to_vec();
-        CommandFailure::new("git push origin refs/heads/run", result)
+    /// A push that failed with `stdout` and `stderr`, as the driver reports it.
+    async fn failed_push(stdout: &str, stderr: &str) -> CommandFailure {
+        let mock = MockSandbox {
+            exec_result: exec_result(stdout, stderr, Some(128), Termination::Exited, 210),
+            ..MockSandbox::default()
+        };
+        let captured = run_captured(&*mock.handle(), ExecSpec::bash("git push"))
+            .await
+            .unwrap();
+        CommandFailure::new("metadata push", &captured)
     }
 
     #[derive(Debug, thiserror::Error)]
@@ -109,30 +123,34 @@ mod tests {
         source:  CommandFailure,
     }
 
-    #[test]
-    fn display_for_log_walks_the_chain_and_emits_the_tail() {
+    #[tokio::test]
+    async fn display_for_log_walks_the_chain_and_emits_the_tail() {
         let error = Wrapped {
             message: "metadata push failed".to_string(),
-            source:  failed_push("last stdout line", "last stderr line"),
+            source:  failed_push("last stdout line", "last stderr line").await,
         };
 
         let rendered = display_for_log(&error, &NoRedaction);
 
         assert!(rendered.contains("metadata push failed"));
         assert!(rendered.contains("caused by: "));
-        assert!(rendered.contains("git push origin refs/heads/run"));
+        assert!(
+            rendered.contains("metadata push failed: the command exited with code 128"),
+            "{rendered}"
+        );
         assert!(rendered.contains("--- stderr (truncated=false, bytes=16) ---"));
         assert!(rendered.contains("last stderr line"));
         assert!(rendered.contains("--- stdout (truncated=false, bytes=16) ---"));
         assert!(rendered.contains("last stdout line"));
     }
 
-    #[test]
-    fn display_for_log_redacts_through_the_applications_redactor() {
+    #[tokio::test]
+    async fn display_for_log_redacts_through_the_applications_redactor() {
         let error = failed_push(
             &format!("stdout secret {SECRET}"),
             &format!("stderr secret {SECRET}"),
-        );
+        )
+        .await;
 
         let rendered = display_for_log(&error, &MaskToken(SECRET));
 

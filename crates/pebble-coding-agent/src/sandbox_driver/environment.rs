@@ -34,16 +34,15 @@ use async_trait::async_trait;
 #[cfg(feature = "mcp")]
 use sandbox_driver::PortSupport;
 use sandbox_driver::{
-    Error as DriverError, ExecControls, ExecSpec, FileKind, OutputLoss, OutputSink, OutputStream,
-    Sandbox,
+    CommandFailure, Error as DriverError, ExecControls, ExecSpec, FileKind, OutputLoss, OutputSink,
+    OutputStream, Sandbox, Termination,
 };
 use tokio::io::AsyncReadExt as _;
 use tokio::sync::OnceCell;
 use tracing::warn;
 
 use super::exec::{
-    CommandFailure, ExecResult as DriverExecResult, ExecStreamingResult, ParseError, SandboxExec,
-    command_termination, program_exit_code,
+    ExecStreamingResult, ParseError, SandboxExec, command_termination, program_exit_code,
 };
 use super::path::{join_sandbox_path, resolve_path, shell_quote};
 use super::search;
@@ -99,9 +98,12 @@ impl SandboxEnvironment {
             .await
             .map_err(|error| parse_error(message, error))?;
         if !result.success() {
-            return Err(command_error(message, CommandFailure::new("uname", result)));
+            return Err(command_error(
+                message,
+                CommandFailure::new("uname", &result),
+            ));
         }
-        let uname = result.stdout_lossy();
+        let uname = String::from_utf8_lossy(&result.stdout.bytes);
         let mut words = uname.split_whitespace();
         let platform = words.next().unwrap_or_default().to_ascii_lowercase();
         let version = words.next().unwrap_or_default();
@@ -188,16 +190,15 @@ impl SandboxEnvironment {
         spec.timeout_ms = Some(duration_ms(FS_TIMEOUT));
         let result = self
             .exec()
-            .run_streaming(spec, ExecControls::default(), None)
+            .capture(spec)
             .await
-            .map_err(|error| environment_error(&format!("Failed to stat {path}"), error))?
-            .result;
-        match result.exit_code {
+            .map_err(|error| environment_error(&format!("Failed to stat {path}"), error))?;
+        match result.outcome.exit_code {
             Some(0) => Ok(true),
-            Some(1) if result.termination == sandbox_driver::Termination::Exited => Ok(false),
+            Some(1) if result.outcome.termination == Termination::Exited => Ok(false),
             _ => Err(command_error(
                 &format!("Failed to stat {path}"),
-                CommandFailure::new("stat", result),
+                CommandFailure::new("stat", &result),
             )),
         }
     }
@@ -299,7 +300,6 @@ impl Environment for SandboxEnvironment {
             "move",
         )
         .await
-        .map(drop)
     }
 
     async fn delete_file(&self, path: &str) -> EnvResult<()> {
@@ -324,7 +324,6 @@ impl Environment for SandboxEnvironment {
             "delete",
         )
         .await
-        .map(drop)
     }
 
     async fn file_exists(&self, path: &str) -> EnvResult<bool> {
@@ -336,7 +335,6 @@ impl Environment for SandboxEnvironment {
         // Pebble's depth counts the listed level as 1; the driver's counts
         // levels below it, so 0 is the directory's own children.
         let driver_depth = u32::try_from(depth.unwrap_or(1).saturating_sub(1)).unwrap_or(u32::MAX);
-        let prefix = format!("{}/", resolved.trim_end_matches('/'));
         let mut entries: Vec<DirEntry> = self
             .handle
             .files()
@@ -347,12 +345,9 @@ impl Environment for SandboxEnvironment {
             .map(|entry| DirEntry {
                 is_dir: entry.kind == FileKind::Directory,
                 size:   (entry.kind == FileKind::File).then_some(entry.size),
-                // The driver names an entry by the listed path joined with
-                // the entry's own; pebble names it relative to the listing.
-                name:   entry
-                    .path
-                    .strip_prefix(&prefix)
-                    .map_or_else(|| entry.path.clone(), str::to_string),
+                // The driver names an entry by its path below the listed
+                // directory, as pebble does.
+                name:   entry.path,
             })
             .collect();
         // Pebble lists in tree order, where `foo/x` comes before `foo-bar`.
@@ -449,18 +444,17 @@ async fn run_fs_command(
     command: &str,
     message: &str,
     label: &str,
-) -> EnvResult<DriverExecResult> {
+) -> EnvResult<()> {
     let mut spec = ExecSpec::bash(command);
     spec.timeout_ms = Some(duration_ms(FS_TIMEOUT));
     let result = exec
-        .run_streaming(spec, ExecControls::default(), None)
+        .capture(spec)
         .await
-        .map_err(|error| environment_error(message, error))?
-        .result;
+        .map_err(|error| environment_error(message, error))?;
     if result.success() {
-        Ok(result)
+        Ok(())
     } else {
-        Err(command_error(message, CommandFailure::new(label, result)))
+        Err(command_error(message, CommandFailure::new(label, &result)))
     }
 }
 
