@@ -23,15 +23,10 @@ optional `models.toml` over the upstream catalog and supplies an application-own
 
 ## Setup
 
-Pebble is a library crate. Its unfrozen Git dependencies use exactly
-`branch = "main"`; a different ref is a different Cargo source and can make an
-application link two copies. During the sandbox API migration, every
-`sandbox-driver` dependency instead uses the exact v2.1 revision
-`1da4959f6890a1c80adaef5240d333110d5b89f6` in `Cargo.toml`, shared with Petri and
-Fabro. A library's lockfile does not constrain downstream consumers. Keep this
-manifest pin and the nightly guard until all three migrate together.
-
-Pick up changes to the unfrozen dependencies with
+Pebble is a library crate. It depends on `lithos-llm`, `sandbox-driver`, and
+(for tests) `twins` as git dependencies on exactly `branch = "main"`: not a
+`rev`, and not an omitted ref, which Cargo treats as a different source, so an
+application would link two copies. Pick up upstream changes with
 `cargo update -p <crate>` and commit `Cargo.lock`; an application's own
 `Cargo.lock` decides what it ships. If you change an API another Lithos
 repository uses, fix that repository promptly. Do not use a `[patch]` section.
@@ -111,7 +106,8 @@ Tests that reach `pebble_coding_agent::test_support` need the `test-util`
 feature, the search providers in `pebble_coding_agent::search::providers`
 need `search-providers` along with their tests, and the sandbox-driver
 adapter in `pebble_coding_agent::sandbox_driver` needs `sandbox-driver` (its
-tests run over the driver's Host provider in a temporary directory), which is
+tests run over the driver's built-in Host provider, through its `Sandboxes`
+catalog, in a temporary directory), which is
 why the test tasks pass `--all-features`. The provider tests answer each search from a fake engine
 served by axum in the test process, so they need no key and no network.
 
