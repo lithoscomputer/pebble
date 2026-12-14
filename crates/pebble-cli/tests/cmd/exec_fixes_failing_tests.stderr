@@ -26,4 +26,4 @@ turns:  5
 tools:  4 call(s), 1 failed
         apply_patch x1, shell_command x3
 tokens: 50 in, 25 out, 0 reasoning, 0 cached (75 total)
-cost:   $0.0007
+cost:   $0.0010
