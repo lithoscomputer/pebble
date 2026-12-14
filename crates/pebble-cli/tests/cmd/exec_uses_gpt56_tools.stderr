@@ -12,4 +12,4 @@ turns:  2
 tools:  2 call(s), 0 failed
         shell_command x1, update_plan x1
 tokens: 20 in, 10 out, 0 reasoning, 0 cached (30 total)
-cost:   $0.0003
+cost:   $0.0004

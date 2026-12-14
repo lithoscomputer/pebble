@@ -304,7 +304,9 @@ fn key_credentials(
     }
     match provider.auth() {
         AuthScheme::Bearer { .. } => Ok(Credentials::bearer(key)),
-        AuthScheme::Header { name } => Ok(Credentials::header(CredentialHeader::new(name, key))),
+        AuthScheme::Header { name, .. } => {
+            Ok(Credentials::header(CredentialHeader::new(name, key)))
+        }
         AuthScheme::BedrockBearer => Ok(Credentials::BedrockBearer(key)),
         _ => Err(mismatch(provider)),
     }
