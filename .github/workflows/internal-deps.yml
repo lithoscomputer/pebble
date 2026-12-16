@@ -65,7 +65,7 @@ jobs:
       # tracking issue.
       #
       # sandbox-driver is deliberately left out: its main is becoming
-      # new-API-only, so Cargo.toml pins tag v2.1 by revision (SANDBOX_DRIVER_PIN),
+      # new-API-only, so Cargo.toml pins tag v2.2 by revision (SANDBOX_DRIVER_PIN),
       # the last commit with the old API that Pebble, Fabro, and Petri use.
       # Lift the pin once all three are ported to the new API and switch
       # together: restore branch = "main" in all three manifests, add
@@ -147,12 +147,12 @@ jobs:
       # The lock must keep a single sandbox-driver, at the pinned commit.
       - name: Check that sandbox-driver is still pinned
         env:
-          SANDBOX_DRIVER_PIN: 1da4959f6890a1c80adaef5240d333110d5b89f6 # tag v2.1
+          SANDBOX_DRIVER_PIN: 2c90b0fb197e8a482c5ac979cb1dae7bc55399ae # tag v2.2
         run: |
           set -euo pipefail
           sources="$(grep -o 'git+https://github.com/lithoscomputer/sandbox-driver[^"]*' Cargo.lock | sort -u)"
           if [ "$(wc -l <<< "$sources")" -ne 1 ] || [ "${sources##*#}" != "$SANDBOX_DRIVER_PIN" ]; then
-            echo "::error::Cargo.lock must lock sandbox-driver only at tag v2.1 ($SANDBOX_DRIVER_PIN), but locks: $sources"
+            echo "::error::Cargo.lock must lock sandbox-driver only at tag v2.2 ($SANDBOX_DRIVER_PIN), but locks: $sources"
             exit 1
           fi
 
