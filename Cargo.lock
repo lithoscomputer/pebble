@@ -1798,7 +1798,6 @@ dependencies = [
  "rustix",
  "sandbox-driver",
  "sandbox-driver-host",
- "sandbox-driver-testing",
  "serde",
  "serde_json",
  "sha2",
@@ -2264,7 +2263,7 @@ dependencies = [
 [[package]]
 name = "sandbox-driver"
 version = "0.1.0"
-source = "git+https://github.com/lithoscomputer/sandbox-driver?rev=2eb27bb8fd9bfbfb5f49bce8be419fe0eb1aa2c7#2eb27bb8fd9bfbfb5f49bce8be419fe0eb1aa2c7"
+source = "git+https://github.com/lithoscomputer/sandbox-driver?branch=main#2b554727eb5b3df18e90f644a08a82584d0ae598"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -2284,7 +2283,7 @@ dependencies = [
 [[package]]
 name = "sandbox-driver-host"
 version = "0.1.0"
-source = "git+https://github.com/lithoscomputer/sandbox-driver?rev=2eb27bb8fd9bfbfb5f49bce8be419fe0eb1aa2c7#2eb27bb8fd9bfbfb5f49bce8be419fe0eb1aa2c7"
+source = "git+https://github.com/lithoscomputer/sandbox-driver?branch=main#2b554727eb5b3df18e90f644a08a82584d0ae598"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2302,7 +2301,7 @@ dependencies = [
 [[package]]
 name = "sandbox-driver-protocol"
 version = "0.1.0"
-source = "git+https://github.com/lithoscomputer/sandbox-driver?rev=2eb27bb8fd9bfbfb5f49bce8be419fe0eb1aa2c7#2eb27bb8fd9bfbfb5f49bce8be419fe0eb1aa2c7"
+source = "git+https://github.com/lithoscomputer/sandbox-driver?branch=main#2b554727eb5b3df18e90f644a08a82584d0ae598"
 dependencies = [
  "async-trait",
  "base64",
@@ -2315,18 +2314,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
-]
-
-[[package]]
-name = "sandbox-driver-testing"
-version = "0.1.0"
-source = "git+https://github.com/lithoscomputer/sandbox-driver?rev=2eb27bb8fd9bfbfb5f49bce8be419fe0eb1aa2c7#2eb27bb8fd9bfbfb5f49bce8be419fe0eb1aa2c7"
-dependencies = [
- "async-trait",
- "sandbox-driver",
- "serde_json",
- "tokio",
- "tokio-util",
 ]
 
 [[package]]
