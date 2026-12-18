@@ -26,8 +26,8 @@ optional `models.toml` over the upstream catalog and supplies an application-own
 Pebble is a library crate. Its unfrozen Git dependencies use exactly
 `branch = "main"`; a different ref is a different Cargo source and can make an
 application link two copies. During the sandbox API migration, every
-`sandbox-driver` dependency instead uses the exact v2.2 revision
-`2c90b0fb197e8a482c5ac979cb1dae7bc55399ae` in `Cargo.toml`, shared with Petri and
+`sandbox-driver` dependency instead uses the exact v2.3 revision
+`2eb27bb8fd9bfbfb5f49bce8be419fe0eb1aa2c7` in `Cargo.toml`, shared with Petri and
 Fabro. A library's lockfile does not constrain downstream consumers. Keep this
 manifest pin and the nightly guard until all three migrate together.
 
