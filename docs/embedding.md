@@ -400,6 +400,20 @@ the parent. Applications use `agent.session()` to read it.
 
 For a custom policy or approval flow, install `PermissionMiddleware` directly. `CodingAgentOptions::with_recorded_permission_level` records metadata only; it does not enforce permissions. Add a `ToolApprovalService` with `PermissionMiddleware::with_approval` when calls that are not auto-approved should remain visible and ask for approval. Without an approval service, those tools are hidden and direct attempts are denied.
 
+Each approval is on the event stream. `ToolApprovalRequested` names the call and
+the access category of its tool; the arguments are in the `ToolCallStarted`
+before it. `ToolApprovalResolved` says how it ended: `Allowed`, `Denied` with
+the reason, `Cancelled`, or `Failed` when the service itself failed. The event
+sink accepts the request before the service is asked, and the outcome before an
+allowed call runs. If the sink refuses either one, the prompt ends and the tool
+does not run. Show open approvals from these events: a request with no outcome
+for the same session and call is still waiting, or was open when the process
+stopped.
+
+A `ToolApprovalService` receives the call's cancellation token as
+`request.cancellation()` and should return soon after it fires. Whatever it
+returns then is recorded as `Cancelled`, and the tool does not run.
+
 ### Optional application services
 
 Optional seams follow the same rule. Pebble installs no implementation by

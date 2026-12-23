@@ -24,7 +24,8 @@ use pebble_coding_agent::events::{
     InputContent, InputSource, LlmOutputKind, LlmRetryPhase, McpToolSummary, MemoryFileSummary,
     PermissionLevel, ReasoningOutput, SkillActivationSource, SkillSummary, SkippedSkill,
     SkippedSkillReason, TodoCreatedProps, TodoDeletedProps, TodoListKind, TodoStatus,
-    TodoUpdatedProps, TokenCounts, ToolCategory, ToolErrorKind, ToolSource, ToolSummary, Usage,
+    TodoUpdatedProps, TokenCounts, ToolApprovalOutcome, ToolCategory, ToolErrorKind, ToolSource,
+    ToolSummary, Usage,
 };
 use pebble_coding_agent::{Error, InterruptReason};
 use serde::Serialize;
@@ -141,6 +142,35 @@ fn every_variant() -> Vec<CodingEvent> {
             tool_name:    "shell".into(),
             tool_call_id: "call_1".into(),
             arguments:    serde_json::json!({"command": "cargo test"}),
+        },
+        CodingEvent::ToolApprovalRequested {
+            tool_name:    "shell".into(),
+            tool_call_id: "call_1".into(),
+            category:     ToolCategory::Shell,
+        },
+        CodingEvent::ToolApprovalResolved {
+            tool_name:    "shell".into(),
+            tool_call_id: "call_1".into(),
+            outcome:      ToolApprovalOutcome::Allowed,
+        },
+        CodingEvent::ToolApprovalResolved {
+            tool_name:    "write_file".into(),
+            tool_call_id: "call_2".into(),
+            outcome:      ToolApprovalOutcome::Denied {
+                reason: "not this file".into(),
+            },
+        },
+        CodingEvent::ToolApprovalResolved {
+            tool_name:    "shell".into(),
+            tool_call_id: "call_3".into(),
+            outcome:      ToolApprovalOutcome::Cancelled,
+        },
+        CodingEvent::ToolApprovalResolved {
+            tool_name:    "shell".into(),
+            tool_call_id: "call_4".into(),
+            outcome:      ToolApprovalOutcome::Failed {
+                message: "the approval channel closed".into(),
+            },
         },
         CodingEvent::ToolCallOutputDelta {
             delta: "running 1 test".into(),
