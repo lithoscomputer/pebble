@@ -505,7 +505,11 @@ impl agent::ToolMiddleware for CodingToolService {
         // Permission layers belong to the application and may serve many
         // sessions, so the call carries the stream its approvals go on.
         request.extensions_mut().insert(ApprovalLog::new(
-            self.emitter.clone(),
+            SessionBoundEmitter::new(
+                self.emitter.clone(),
+                self.session_scope.session_id().as_str(),
+                Some(call_id.clone()),
+            ),
             Arc::clone(&self.redactor),
         ));
         let outcome = next.run(request).await?;

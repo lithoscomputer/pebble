@@ -12,7 +12,7 @@ use pebble_agent::{
 
 use super::native::NativeTool;
 use crate::SessionScope;
-use crate::event::Emitter;
+use crate::event::SessionBoundEmitter;
 use crate::redact::Redactor;
 use crate::types::{CodingEvent, PermissionLevel, ToolApprovalOutcome, ToolCategory};
 
@@ -78,18 +78,18 @@ pub trait ToolApprovalService: Send + Sync {
 ///
 /// The coding tool service attaches it to every call it passes inward.
 pub(crate) struct ApprovalLog {
-    emitter:  Emitter,
+    emitter:  SessionBoundEmitter,
     redactor: Arc<dyn Redactor>,
 }
 
 impl ApprovalLog {
-    pub(crate) fn new(emitter: Emitter, redactor: Arc<dyn Redactor>) -> Self {
+    pub(crate) fn new(emitter: SessionBoundEmitter, redactor: Arc<dyn Redactor>) -> Self {
         Self { emitter, redactor }
     }
 
     /// Records that `request` is about to be put to the approval service.
     async fn requested(&self, request: &ToolCallRequest) -> StdResult<(), ToolSystemError> {
-        self.record(request, CodingEvent::ToolApprovalRequested {
+        self.record(CodingEvent::ToolApprovalRequested {
             tool_name:    request.call().name.clone(),
             tool_call_id: request.call().id.clone(),
             category:     gate_category(request.descriptor()),
@@ -103,17 +103,15 @@ impl ApprovalLog {
         request: &ToolCallRequest,
         outcome: &ToolApprovalOutcome,
     ) -> StdResult<(), ToolSystemError> {
-        let redacted = |text: &str| self.redactor.redact(text).into_owned();
-        let outcome = match outcome {
-            ToolApprovalOutcome::Denied { reason } => ToolApprovalOutcome::Denied {
-                reason: redacted(reason),
-            },
-            ToolApprovalOutcome::Failed { message } => ToolApprovalOutcome::Failed {
-                message: redacted(message),
-            },
-            ToolApprovalOutcome::Allowed | ToolApprovalOutcome::Cancelled => outcome.clone(),
-        };
-        self.record(request, CodingEvent::ToolApprovalResolved {
+        let mut outcome = outcome.clone();
+        match &mut outcome {
+            ToolApprovalOutcome::Denied { reason: text }
+            | ToolApprovalOutcome::Failed { message: text } => {
+                *text = self.redactor.redact(text).into_owned();
+            }
+            ToolApprovalOutcome::Allowed | ToolApprovalOutcome::Cancelled => {}
+        }
+        self.record(CodingEvent::ToolApprovalResolved {
             tool_name: request.call().name.clone(),
             tool_call_id: request.call().id.clone(),
             outcome,
@@ -122,16 +120,8 @@ impl ApprovalLog {
     }
 
     /// Publishes one event and waits for the event sink to accept it.
-    async fn record(
-        &self,
-        request: &ToolCallRequest,
-        event: CodingEvent,
-    ) -> StdResult<(), ToolSystemError> {
-        self.emitter.emit_with_tool_call_id(
-            request.session().session_id().as_str(),
-            event,
-            Some(request.call().id.clone()),
-        );
+    async fn record(&self, event: CodingEvent) -> StdResult<(), ToolSystemError> {
+        self.emitter.emit(event);
         self.emitter.flush().await.map(drop).map_err(|failure| {
             ToolSystemError::with_source(
                 "the tool approval could not be recorded",
@@ -152,31 +142,31 @@ async fn ask(
         log.requested(request).await?;
     }
     let cancelled = || request.cancellation().is_cancelled();
-    let (outcome, failure) = if cancelled() {
-        (ToolApprovalOutcome::Cancelled, None)
+    let outcome = if cancelled() {
+        ToolApprovalOutcome::Cancelled
     } else {
         match approval.approve(request).await {
             // A service answers a cancelled call with whatever it has, an
             // error included, so its answer is nobody's decision.
-            _ if cancelled() => (ToolApprovalOutcome::Cancelled, None),
-            Err(error) => (
-                ToolApprovalOutcome::Failed {
-                    message: error.message().to_owned(),
-                },
-                Some(error),
-            ),
-            Ok(ApprovalDecision::Allow) => (ToolApprovalOutcome::Allowed, None),
-            Ok(ApprovalDecision::Deny { reason }) => (ToolApprovalOutcome::Denied { reason }, None),
+            _ if cancelled() => ToolApprovalOutcome::Cancelled,
+            Ok(ApprovalDecision::Allow) => ToolApprovalOutcome::Allowed,
+            Ok(ApprovalDecision::Deny { reason }) => ToolApprovalOutcome::Denied { reason },
+            Err(error) => {
+                if let Some(log) = log {
+                    let failed = ToolApprovalOutcome::Failed {
+                        message: error.message().to_owned(),
+                    };
+                    // The prompt ends with the service's error either way.
+                    let _ = log.resolved(request, &failed).await;
+                }
+                return Err(error);
+            }
         }
     };
-    let recorded = match log {
-        Some(log) => log.resolved(request, &outcome).await,
-        None => Ok(()),
-    };
-    match failure {
-        Some(error) => Err(error),
-        None => recorded.map(|()| outcome),
+    if let Some(log) = log {
+        log.resolved(request, &outcome).await?;
     }
+    Ok(outcome)
 }
 
 /// A permission layer that governs both discovery and invocation.

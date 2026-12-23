@@ -17,7 +17,7 @@ use pebble_coding_agent::events::{
 };
 use pebble_coding_agent::extensions::Redactor;
 use pebble_coding_agent::test_support::{
-    FixedPermission, MockEnvironment, ScriptedCall, ScriptedProvider, client_from, text_response,
+    FixedPermission, MockEnvironment, ScriptedCall, scripted_client, text_response,
     tool_call_response,
 };
 use pebble_coding_agent::tools::{
@@ -26,7 +26,6 @@ use pebble_coding_agent::tools::{
 };
 use pebble_coding_agent::{CodingAgent, Error, SessionId, SessionScope};
 use serde_json::json;
-use tokio::sync::Notify;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
@@ -76,19 +75,18 @@ impl EventSink for SlowSink {
     }
 }
 
-/// What the approval service does with the call it is given.
+/// What the approval service answers, and when.
 enum Answer {
-    Give(ApprovalDecision),
-    Fail,
-    /// Waits for the call to be cancelled, then allows it.
-    AllowOnceCancelled(Arc<Notify>),
-    /// Waits for the call to be cancelled, then fails.
-    FailOnceCancelled(Arc<Notify>),
+    Now(Result<ApprovalDecision, &'static str>),
+    /// Cancels the prompt first, so the answer comes too late.
+    AfterCancel(Result<ApprovalDecision, &'static str>),
 }
 
 struct Service {
     journal: Journal,
     answer:  Answer,
+    /// Cancels the prompt this service is asked from.
+    cancel:  CancellationToken,
 }
 
 #[async_trait]
@@ -98,20 +96,15 @@ impl ToolApprovalService for Service {
         request: &ToolCallRequest,
     ) -> Result<ApprovalDecision, ToolSystemError> {
         self.journal.push("asked");
-        match &self.answer {
-            Answer::Give(decision) => Ok(decision.clone()),
-            Answer::Fail => Err(ToolSystemError::new("the approval channel closed")),
-            Answer::AllowOnceCancelled(asked) => {
-                asked.notify_one();
+        let answer = match &self.answer {
+            Answer::Now(answer) => answer,
+            Answer::AfterCancel(answer) => {
+                self.cancel.cancel();
                 request.cancellation().cancelled().await;
-                Ok(ApprovalDecision::Allow)
+                answer
             }
-            Answer::FailOnceCancelled(asked) => {
-                asked.notify_one();
-                request.cancellation().cancelled().await;
-                Err(ToolSystemError::new("the approval channel closed"))
-            }
-        }
+        };
+        answer.clone().map_err(ToolSystemError::new)
     }
 }
 
@@ -129,12 +122,12 @@ async fn run(
     permission: ToolPermission,
     answer: Answer,
     refuses: Option<&'static str>,
-    cancel: &CancellationToken,
 ) -> Result<(), Error> {
-    let (client, _provider) = client_from(ScriptedProvider::new(vec![
+    let cancel = CancellationToken::new();
+    let (client, _provider) = scripted_client(vec![
         ScriptedCall::response(tool_call_response("work", "call_1", json!({}))),
         ScriptedCall::response(text_response("done")),
-    ]));
+    ]);
     let ran = journal.clone();
     let tool = RegisteredTool::function(
         "work",
@@ -160,6 +153,7 @@ async fn run(
                 Arc::new(Service {
                     journal: journal.clone(),
                     answer,
+                    cancel: cancel.clone(),
                 }),
             ),
         ))
@@ -167,7 +161,7 @@ async fn run(
         .await
         .expect("the coding agent builds");
     agent
-        .prompt_with_cancellation("work", cancel)
+        .prompt_with_cancellation("work", &cancel)
         .await
         .result
         .map(|_| ())
@@ -180,9 +174,8 @@ async fn an_approval_is_recorded_before_it_is_asked_and_before_the_call_runs() {
     run(
         &journal,
         ToolPermission::RequireApproval,
-        Answer::Give(ApprovalDecision::Allow),
+        Answer::Now(Ok(ApprovalDecision::Allow)),
         None,
-        &CancellationToken::new(),
     )
     .await
     .expect("the prompt succeeds");
@@ -206,9 +199,8 @@ async fn a_policy_that_decides_alone_records_no_approval() {
         run(
             &journal,
             permission.clone(),
-            Answer::Give(ApprovalDecision::Allow),
+            Answer::Now(Ok(ApprovalDecision::Allow)),
             None,
-            &CancellationToken::new(),
         )
         .await
         .expect("the prompt succeeds");
@@ -230,9 +222,8 @@ async fn nobody_is_asked_and_nothing_runs_when_the_stream_refuses_the_approval()
         let error = run(
             &journal,
             ToolPermission::RequireApproval,
-            Answer::Give(ApprovalDecision::Allow),
+            Answer::Now(Ok(ApprovalDecision::Allow)),
             Some(refuses),
-            &CancellationToken::new(),
         )
         .await
         .expect_err("the prompt cannot outlive its stream");
@@ -243,24 +234,18 @@ async fn nobody_is_asked_and_nothing_runs_when_the_stream_refuses_the_approval()
 
 #[tokio::test]
 async fn an_answer_that_arrives_after_a_cancel_is_not_a_decision() {
-    for late_answer in [Answer::AllowOnceCancelled, Answer::FailOnceCancelled] {
+    for late_answer in [
+        Ok(ApprovalDecision::Allow),
+        Err("the approval channel closed"),
+    ] {
         let journal = Journal::default();
-        let asked = Arc::new(Notify::new());
-        let cancel = CancellationToken::new();
-
-        let (result, ()) = tokio::join!(
-            run(
-                &journal,
-                ToolPermission::RequireApproval,
-                late_answer(Arc::clone(&asked)),
-                None,
-                &cancel,
-            ),
-            async {
-                asked.notified().await;
-                cancel.cancel();
-            }
-        );
+        let result = run(
+            &journal,
+            ToolPermission::RequireApproval,
+            Answer::AfterCancel(late_answer),
+            None,
+        )
+        .await;
 
         assert!(matches!(result, Err(Error::Interrupted(_))), "{result:?}");
         assert_eq!(journal.entries(), [
@@ -280,9 +265,8 @@ async fn a_failed_approval_service_is_recorded_and_ends_the_prompt() {
     let error = run(
         &journal,
         ToolPermission::RequireApproval,
-        Answer::Fail,
+        Answer::Now(Err("the approval channel closed")),
         None,
-        &CancellationToken::new(),
     )
     .await
     .expect_err("a failed service ends the prompt");
@@ -312,9 +296,10 @@ async fn an_approval_names_its_session_and_call_and_hides_secrets() {
             PermissionMiddleware::new(Arc::new(FixedPermission(ToolPermission::RequireApproval)))
                 .with_approval(Arc::new(Service {
                     journal: Journal::default(),
-                    answer:  Answer::Give(ApprovalDecision::Deny {
+                    answer:  Answer::Now(Ok(ApprovalDecision::Deny {
                         reason: "hunter2 is a password".to_owned(),
-                    }),
+                    })),
+                    cancel:  CancellationToken::new(),
                 })),
         ));
 
