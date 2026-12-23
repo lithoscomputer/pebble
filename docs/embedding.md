@@ -269,7 +269,8 @@ An answer that stops at the model's output limit is not replayed: the same
 request would stop at the same place. Pebble keeps the answer as far as it got,
 emits an `output_limit` warning, and asks the model once, in a user turn the
 event stream attributes to the agent, to continue from where it stopped. A
-second cut in the same prompt is reported and left as it stands. A tool call
+second cut in the same prompt is reported and left as it stands, and so is a cut
+in a wrap-up answer. A tool call
 the limit cut short never reaches pebble: `lithos-llm` drops it and reports a
 `truncated_tool_call` warning, which pebble passes on as a `Warning` event.
 
@@ -277,20 +278,32 @@ the limit cut short never reaches pebble: `lithos-llm` drops it and reports a
 
 `CodingAgentOptions::with_max_tool_rounds` bounds how many tool rounds one
 prompt may run, where a round is one model turn that asks for tools plus the
-execution of those calls. Without it there is no limit. Once the rounds are
-spent the model is still asked for its answer; a turn that asks for tools
-instead ends the prompt with `Error::ToolRoundsExhausted`, its calls recorded
-as `Cancelled` without running and a `ToolRoundsExhausted` event on the stream.
-The agent stays open and the next prompt gets a fresh budget. A workflow that
-runs an agent to reach a decision uses this to cap the cost of one decision and
-to fall back to a default when the agent does not reach one.
+execution of those calls. `with_max_turns` bounds model responses instead, and
+`with_wall_clock_timeout` bounds time. None is set by default. They count
+different things and may be set together; the first one reached applies. The next
+prompt gets fresh budgets.
 
-`CodingAgentOptions::with_max_turns` bounds model responses instead. A prompt
-that has used its turns and would ask the model again ends with
-`Error::Interrupted(InterruptReason::TurnLimit)` at the boundary a wall-clock
-timeout uses: every tool call the last turn made has its result. The two
-budgets count different things and may be set together; whichever is reached
-first ends the prompt, with its own error.
+A prompt that reaches one of them wraps up. The stream carries a `LimitReached`
+event, a user turn it attributes to the agent tells the model why, and the model
+is asked for its answer one last time, with tool calls ruled out. That answer is
+the prompt's output, and `PromptReport::limit` names the limit. Check it before
+treating the output as finished work: the model was stopped, and says in the
+answer what it left undone. A workflow that runs an agent to reach a decision
+uses a budget to cap the cost of one decision, and `limit` to fall back to a
+default.
+
+The wrap-up request comes on top of the budget. A prompt with `with_max_turns(5)`
+makes up to six model requests, and one that runs out of time gets up to 60 more
+seconds for its answer. When the time runs out, the round in progress is
+cancelled first and every tool call in it gets its result; an answer that is
+already in stands as it is.
+
+The prompt fails when the wrap-up produces no answer. A model that asks for tools
+anyway, which some providers cannot prevent, has those calls recorded as
+`Cancelled` without running. The error names the limit:
+`Error::ToolRoundsExhausted`, `Error::Interrupted(InterruptReason::TurnLimit)`,
+or `Error::Interrupted(InterruptReason::WallClockTimeout)`, which is also how a
+wrap-up that takes too long ends. The agent stays open either way.
 
 Applications use `lithos-llm` directly to build clients and use its public
 model types. The Pebble packages do not re-export their dependencies.

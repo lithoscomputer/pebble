@@ -439,8 +439,15 @@ impl CodingAgentOptions {
         self
     }
 
-    /// Sets how long one prompt may take before the agent cancels it. The
-    /// agent stays open; the next prompt gets a fresh budget.
+    /// Sets how long one prompt may take before it has to wrap up.
+    ///
+    /// When the time is up, the round in progress is cancelled and the prompt
+    /// wraps up as it does under
+    /// [`with_max_tool_rounds`](Self::with_max_tool_rounds). An answer that is
+    /// already in stands as it is. The wrap-up gets up to 60 more seconds;
+    /// a prompt that has no answer by then ends with
+    /// [`InterruptReason::WallClockTimeout`](crate::InterruptReason::WallClockTimeout).
+    /// The agent stays open; the next prompt gets a fresh budget.
     #[must_use]
     pub const fn with_wall_clock_timeout(mut self, timeout: Duration) -> Self {
         self.wall_clock_timeout = Some(timeout);
@@ -455,16 +462,24 @@ impl CodingAgentOptions {
     /// The budget covers one call to
     /// [`CodingAgent::prompt`](crate::CodingAgent::prompt) or
     /// [`continue_prompt`](crate::CodingAgent::continue_prompt), queued
-    /// follow-ups included, and starts over with the next one. Once `rounds`
-    /// rounds have run, the model is still asked for its answer: a turn that
-    /// answers with text completes the prompt as usual, and a turn that asks
-    /// for tools again ends it with
+    /// follow-ups included, and starts over with the next one.
+    ///
+    /// Once `rounds` rounds have run, the prompt wraps up. The stream carries
+    /// [`LimitReached`](crate::events::CodingEvent::LimitReached), a user turn
+    /// tells the model it can call no more tools, and the model is asked for
+    /// its answer one last time. That answer completes the prompt, and
+    /// [`PromptReport::limit`](crate::PromptReport::limit) names the limit.
+    /// Input that arrives too late for that request, and the results of
+    /// children still running, wait for the next prompt. With `0`, the wrap-up
+    /// is the prompt's only request.
+    ///
+    /// Some providers cannot rule tool calls out. A model that asks for tools
+    /// anyway ends the prompt with
     /// [`Error::ToolRoundsExhausted`](crate::Error::ToolRoundsExhausted). The
     /// calls of that turn are recorded as `Cancelled` without running, so
     /// history stays paired, and the stream carries
     /// [`ToolRoundsExhausted`](crate::events::CodingEvent::ToolRoundsExhausted).
-    /// With `0`, the first turn that asks for tools ends the prompt this way.
-    /// The agent stays open for the next prompt.
+    /// The agent stays open for the next prompt either way.
     ///
     /// Subagents built from these options share the limit, applied to each of
     /// their own prompts.
@@ -482,11 +497,12 @@ impl CodingAgentOptions {
     /// together.
     ///
     /// A turn is one model response. A prompt that has used `max_turns` of
-    /// them and would ask the model again ends instead with
+    /// them and would ask the model again wraps up instead, as it does under
+    /// `with_max_tool_rounds`; the wrap-up request comes on top of
+    /// `max_turns`. A model that asks for tools there ends the prompt with
     /// [`Error::Interrupted`](crate::Error::Interrupted) carrying
-    /// [`InterruptReason::TurnLimit`](crate::InterruptReason::TurnLimit), at
-    /// the same boundary a wall-clock timeout ends it: every tool call the
-    /// last turn made has its result, and the agent stays open for the next
+    /// [`InterruptReason::TurnLimit`](crate::InterruptReason::TurnLimit). Every
+    /// tool call has its result, and the agent stays open for the next
     /// prompt, which gets a fresh budget. Follow-ups queued on a prompt share
     /// its budget; a child session's prompts each get their own. Zero is
     /// rejected when the agent is built.

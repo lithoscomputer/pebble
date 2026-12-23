@@ -121,6 +121,8 @@ pub(super) struct ConversationState {
     /// How many times this prompt has asked the model to continue an answer
     /// that stopped at the output limit.
     output_limit_continuations: u32,
+    /// The limit this prompt reached, once it is wrapping up.
+    pub(super) limit: Option<agent::PromptLimit>,
 }
 
 impl ConversationState {
@@ -143,6 +145,7 @@ impl ConversationState {
             tool_start: None,
             boundary_error: None,
             output_limit_continuations: 0,
+            limit: None,
         }
     }
 
@@ -158,6 +161,7 @@ impl ConversationState {
         self.tool_start = None;
         self.boundary_error = None;
         self.output_limit_continuations = 0;
+        self.limit = None;
     }
 
     fn begin_inference(&mut self, local: ContextWindowSnapshot) {
@@ -210,7 +214,8 @@ impl ConversationState {
     }
 
     fn continue_after_output_limit(&mut self) -> bool {
-        if self.output_limit_continuations >= MAX_OUTPUT_LIMIT_CONTINUATIONS {
+        if self.limit.is_some() || self.output_limit_continuations >= MAX_OUTPUT_LIMIT_CONTINUATIONS
+        {
             return false;
         }
         self.output_limit_continuations += 1;
@@ -353,7 +358,8 @@ impl CodingAgentBridge {
     /// The answer as far as it got is already committed, so the request is one
     /// more user turn on top of it. Every cut is reported as a warning; only
     /// the first [`MAX_OUTPUT_LIMIT_CONTINUATIONS`] in a prompt earn a
-    /// continuation, and after that the answer stands as it is.
+    /// continuation, and after that the answer stands as it is. So does a
+    /// wrap-up answer, which nothing may follow.
     fn continue_after_output_limit(&self) -> Option<agent::UserMessage> {
         let continued = self
             .state
@@ -365,8 +371,7 @@ impl CodingAgentBridge {
             message: if continued {
                 "The answer stopped at the model's output limit; asking it to continue".to_owned()
             } else {
-                "The answer stopped at the model's output limit again; leaving it as it stands"
-                    .to_owned()
+                "The answer stopped at the model's output limit; leaving it as it stands".to_owned()
             },
             details: serde_json::json!({
                 "max_output_tokens": max_output_tokens(&self.config, &self.model_context.facts),
@@ -382,6 +387,14 @@ impl CodingAgentBridge {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// The limit the prompt in progress is wrapping up at.
+    fn limit(&self) -> Option<agent::PromptLimit> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .limit
     }
 
     fn take_boundary_error(&self) -> Option<Error> {
@@ -718,8 +731,13 @@ impl agent::EventProjection for CodingAgentBridge {
                     generation: *generation,
                 });
             }
-            agent::AgentEvent::ToolRoundsExhausted { limit } => {
-                self.emit(CodingEvent::ToolRoundsExhausted { limit: *limit });
+            agent::AgentEvent::LimitReached { limit } => {
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                // Running out of time cuts the round short, like an interrupt.
+                state.interrupt_round();
+                state.limit = Some(*limit);
+                drop(state);
+                self.emit(CodingEvent::LimitReached { limit: *limit });
             }
             _ => {}
         }
@@ -753,22 +771,12 @@ impl agent::AgentLifecycle for CodingAgentBridge {
 
     async fn before_model(
         &self,
-        context: agent::TurnContext<'_>,
+        _context: agent::TurnContext<'_>,
         cancel: &CancellationToken,
     ) -> StdResult<agent::ConversationUpdate, agent::LifecycleError> {
         if cancel.is_cancelled() || self.prompt_cancel().is_cancelled() {
             return Ok(agent::ConversationUpdate::unchanged());
         }
-        // `turn` counts the model turns this prompt has completed. Nothing is
-        // open here — the last turn's calls were answered before the loop came
-        // back around — so ending the prompt leaves the conversation paired,
-        // the way the wall clock does.
-        if let Some(max_turns) = self.config.max_turns
-            && context.turn() >= max_turns
-        {
-            return Err(self.record_boundary_error(Error::Interrupted(InterruptReason::TurnLimit)));
-        }
-
         // Commit the input and any steering before work on the next request.
         self.flush_events().await?;
         self.compact_once_if_needed().await;
@@ -787,16 +795,23 @@ impl agent::AgentLifecycle for CodingAgentBridge {
         if cancel.is_cancelled() || self.prompt_cancel().is_cancelled() {
             return Ok(agent::ConversationUpdate::unchanged());
         }
-        self.stage_task_reminder(tools);
+        // A wrap-up can call no tool, so there is none to remind the model of.
+        if self.limit().is_none() {
+            self.stage_task_reminder(tools);
+        }
         Ok(self.conversation_update(true))
     }
 
     async fn after_model(
         &self,
         _context: agent::TurnContext<'_>,
-        _response: &Response,
+        response: &Response,
         _cancel: &CancellationToken,
     ) -> StdResult<agent::ConversationUpdate, agent::LifecycleError> {
+        // No `after_answer` stage follows a wrap-up, so its cut is reported here.
+        if self.limit().is_some() && response.finish_reason == FinishReason::Length {
+            let _ = self.continue_after_output_limit();
+        }
         // Do not run tools until the response that requested them is durable.
         self.flush_events().await?;
         self.compact_once_if_needed().await;
@@ -949,13 +964,15 @@ impl CodingRuntime {
 
         let content = input.assemble(content_after_skill_expansion(content, &expanded));
         let message = input_message(content, source);
-        self.drive_agent(Some(message), prompt_cancel).await
+        self.drive_agent(Some(message), None, prompt_cancel).await
     }
 
     /// Continues the unfinished prompt through the shared generic agent loop,
-    /// committing nothing before the model is asked.
+    /// committing nothing before the model is asked. With `wrap_up`, only the
+    /// wrap-up answer is left to ask for.
     pub(super) async fn continue_input(
         &mut self,
+        wrap_up: Option<agent::PromptLimit>,
         prompt_cancel: &CancellationToken,
     ) -> Result<Option<String>> {
         if self.state.current() == CodingAgentState::Closed {
@@ -963,7 +980,7 @@ impl CodingRuntime {
         }
         self.check_pump().await?;
         self.state.transition(CodingAgentState::Thinking);
-        self.drive_agent(None, prompt_cancel).await
+        self.drive_agent(None, wrap_up, prompt_cancel).await
     }
 
     /// Runs the generic loop, from `message` or from the conversation as it
@@ -971,6 +988,7 @@ impl CodingRuntime {
     async fn drive_agent(
         &mut self,
         message: Option<agent::UserMessage>,
+        wrap_up: Option<agent::PromptLimit>,
         prompt_cancel: &CancellationToken,
     ) -> Result<Option<String>> {
         self.ensure_coding_agent()?;
@@ -984,9 +1002,14 @@ impl CodingRuntime {
             .take()
             .ok_or_else(|| Error::InvalidState("the coding agent was not built".to_owned()))?;
 
-        let result = match message {
-            Some(message) => agent.prompt_with_cancellation(message, prompt_cancel).await,
-            None => agent.continue_prompt_with_cancellation(prompt_cancel).await,
+        let result = match (message, wrap_up) {
+            (Some(message), _) => agent.prompt_with_cancellation(message, prompt_cancel).await,
+            (None, Some(limit)) => {
+                agent
+                    .continue_wrap_up_with_cancellation(limit, prompt_cancel)
+                    .await
+            }
+            (None, None) => agent.continue_prompt_with_cancellation(prompt_cancel).await,
         };
         self.coding_agent = Some(agent);
         bridge.finish_inference();
@@ -1012,9 +1035,21 @@ impl CodingRuntime {
             }
             Err(agent::AgentError::Aborted) => Err(self.prompt_aborted().await),
             Err(agent::AgentError::Model { source }) => Err(self.emit_llm_error(source)),
-            Err(agent::AgentError::ToolRoundsExhausted { limit }) => {
+            Err(agent::AgentError::NoWrapUpAnswer { limit }) => {
+                let error = match limit {
+                    agent::PromptLimit::ToolRounds { max } => {
+                        self.emit(CodingEvent::ToolRoundsExhausted { limit: max });
+                        Error::ToolRoundsExhausted { limit: max }
+                    }
+                    agent::PromptLimit::ModelTurns { .. } => {
+                        Error::Interrupted(InterruptReason::TurnLimit)
+                    }
+                    agent::PromptLimit::WallClock => {
+                        Error::Interrupted(InterruptReason::WallClockTimeout)
+                    }
+                };
                 self.check_pump().await?;
-                Err(Error::ToolRoundsExhausted { limit })
+                Err(error)
             }
             Err(error) => {
                 self.check_pump().await?;
@@ -1047,6 +1082,7 @@ impl CodingRuntime {
             turn_replay: self.config.turn_replay,
             max_turn_replays: STREAM_CONSUME_RETRIES,
             max_tool_rounds: self.config.max_tool_rounds,
+            max_turns: self.config.max_turns,
             ..agent::AgentConfig::default()
         };
         let mut builder =

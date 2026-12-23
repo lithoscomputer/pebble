@@ -23,6 +23,7 @@ use std::time::SystemTime;
 use lithos_llm::types::{
     ContentPart, Message as LlmMessage, ReasoningOutput, Role, ToolCall, ToolResult,
 };
+use pebble_agent::PromptLimit;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub use self::actor::Actor;
@@ -1193,8 +1194,15 @@ pub enum CodingEvent {
     },
     /// The loop detector fired.
     LoopDetected,
+    /// The prompt reached a limit before the model had answered. The next
+    /// request is the wrap-up: the model is asked for its answer and can call
+    /// no more tools.
+    LimitReached {
+        /// The limit the prompt reached.
+        limit: PromptLimit,
+    },
     /// The model asked for tools after the prompt had run every tool round
-    /// its budget allows.
+    /// its budget allows, in place of giving its wrap-up answer.
     ///
     /// The calls of that turn were recorded as `Cancelled` without running.
     /// The prompt ends with
@@ -1656,6 +1664,9 @@ impl CodingEvent {
                 );
             }
             Self::LoopDetected => warn!(session_id, "Loop detected"),
+            Self::LimitReached { limit } => {
+                warn!(session_id, %limit, "Prompt limit reached; wrapping up");
+            }
             Self::ToolRoundsExhausted { limit } => {
                 warn!(session_id, limit, "Tool round budget exhausted");
             }

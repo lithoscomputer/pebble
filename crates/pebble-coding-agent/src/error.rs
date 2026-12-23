@@ -27,12 +27,14 @@ use crate::tool::ToolRegistrationError;
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum InterruptReason {
-    /// The session's wall-clock budget expired.
+    /// The prompt's wall-clock budget expired, and the model gave no wrap-up
+    /// answer.
     WallClockTimeout,
     /// A caller cancelled the prompt.
     Cancelled,
     /// The prompt used every model turn
-    /// [`max_turns`](crate::CodingAgentOptions::with_max_turns) allowed it.
+    /// [`max_turns`](crate::CodingAgentOptions::with_max_turns) allowed it, and
+    /// the model gave no wrap-up answer.
     TurnLimit,
 }
 
@@ -180,8 +182,9 @@ pub enum Error {
     #[error("interrupted: {0}")]
     Interrupted(InterruptReason),
 
-    /// The model asked for tools again after the prompt had run every tool
-    /// round [`CodingAgentOptions::with_max_tool_rounds`] allows.
+    /// The prompt had run every tool round
+    /// [`CodingAgentOptions::with_max_tool_rounds`] allows, and the model asked
+    /// for tools again in place of giving its wrap-up answer.
     ///
     /// The calls of that turn were recorded as `Cancelled` without running,
     /// history is paired, and the agent is open for the next prompt.

@@ -74,7 +74,7 @@ mod readme {}
 #[doc = include_str!("../../../docs/embedding.md")]
 mod embedding_guide {}
 
-pub use pebble_agent::{SessionId, SessionScope};
+pub use pebble_agent::{PromptLimit, SessionId, SessionScope};
 
 pub use self::coding_agent::{
     CodingAgent, CodingAgentBuildError, CodingAgentBuilder, CodingAgentControlHandle,

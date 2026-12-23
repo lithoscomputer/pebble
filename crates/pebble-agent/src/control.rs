@@ -9,6 +9,7 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::UserMessage;
+use crate::limit::PromptLimit;
 
 pub(crate) struct Control {
     state:  Mutex<ControlState>,
@@ -27,6 +28,8 @@ struct ControlState {
     interrupt_generation: u64,
     settled_interrupt_generation: u64,
     completion_holds: usize,
+    /// The limit the running prompt reached. The first one reached stands.
+    limit: Option<PromptLimit>,
 }
 
 impl ControlState {
@@ -56,6 +59,7 @@ impl Control {
                 interrupt_generation: 0,
                 settled_interrupt_generation: 0,
                 completion_holds: 0,
+                limit: None,
             }),
             idle:   Notify::new(),
             resume: Notify::new(),
@@ -65,6 +69,7 @@ impl Control {
     pub(crate) fn begin_prompt(
         &self,
         parent_cancel: Option<&CancellationToken>,
+        limit: Option<PromptLimit>,
     ) -> Option<CancellationToken> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.closed {
@@ -73,6 +78,7 @@ impl Control {
         debug_assert!(!state.running, "a mutable agent cannot start two prompts");
         state.running = true;
         state.paused = false;
+        state.limit = limit;
         state.prompt_cancel =
             parent_cancel.map_or_else(CancellationToken::new, CancellationToken::child_token);
         state.round_cancel = state.prompt_cancel.child_token();
@@ -99,6 +105,32 @@ impl Control {
         let cancel = state.round_cancel.clone();
         let steering = state.steering.drain(..).collect();
         (cancel, steering)
+    }
+
+    /// Records `reached` as the prompt's limit unless it already has one, and
+    /// returns the limit that stands.
+    pub(crate) fn reach_limit(&self, reached: Option<PromptLimit>) -> Option<PromptLimit> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.limit = state.limit.or(reached);
+        state.limit
+    }
+
+    /// Whether an answer given now is the prompt's last: it reached a limit and
+    /// no steering waits for a reply.
+    pub(crate) fn ends_at_answer(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.limit.is_some() && state.steering.is_empty()
+    }
+
+    /// Waits until the prompt has reached a limit.
+    pub(crate) async fn limit_reached(&self) {
+        loop {
+            let notified = self.resume.notified();
+            if self.reach_limit(None).is_some() {
+                return;
+            }
+            notified.await;
+        }
     }
 
     pub(crate) fn pop_follow_up(&self) -> Option<UserMessage> {
@@ -169,7 +201,7 @@ impl Control {
                 let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                 if !state.steering.is_empty() {
                     CompletionReadiness::SteeringQueued
-                } else if state.completion_holds == 0 {
+                } else if state.completion_holds == 0 || state.limit.is_some() {
                     CompletionReadiness::Ready
                 } else {
                     CompletionReadiness::Waiting
@@ -532,6 +564,34 @@ impl AgentControlHandle {
         true
     }
 
+    /// Ends the running prompt with a wrap-up answer because it reached
+    /// `limit`.
+    ///
+    /// The current round is cancelled, a parked prompt resumes, and the next
+    /// model request is the prompt's last: it rules out tool calls, and its
+    /// answer completes the prompt. A prompt that already has its answer ends
+    /// with that one. A prompt that has already reached a limit is left alone.
+    ///
+    /// Returns whether a prompt was running.
+    pub fn wrap_up(&self, limit: PromptLimit) -> bool {
+        let mut state = self
+            .control
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !state.running {
+            return false;
+        }
+        if state.limit.is_none() {
+            state.limit = Some(limit);
+            state.paused = false;
+            state.round_cancel.cancel();
+        }
+        drop(state);
+        self.control.resume.notify_waiters();
+        true
+    }
+
     /// Closes the agent from a handle: the active prompt aborts and no further
     /// prompt runs.
     ///
@@ -752,7 +812,7 @@ mod tests {
         let handle = AgentControlHandle::detached();
         let _prompt_cancel = handle
             .control
-            .begin_prompt(None)
+            .begin_prompt(None, None)
             .expect("an open control starts a prompt");
 
         assert!(handle.interrupt());
@@ -809,7 +869,7 @@ mod tests {
         let handle = AgentControlHandle::detached();
         let _prompt_cancel = handle
             .control
-            .begin_prompt(None)
+            .begin_prompt(None, None)
             .expect("an open control starts a prompt");
 
         assert!(handle.interrupt());

@@ -12,8 +12,8 @@ use lithos_llm::types::{
     ContentPart, Error as LlmError, ReasoningEffort, RequestBuildError, Speed,
 };
 use pebble_agent::{
-    AgentControlHandle, AgentPendingInput, CompletionLease, QueueOutcome, ToolMiddleware,
-    UserMessage,
+    AgentControlHandle, AgentPendingInput, CompletionLease, PromptLimit, QueueOutcome,
+    ToolMiddleware, UserMessage,
 };
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
@@ -513,6 +513,11 @@ pub struct PromptReport {
     /// session's own: a child's compactions are not listed, and a manual
     /// `compact` between prompts belongs to no prompt.
     pub compactions:       Vec<CompactionAccount>,
+    /// The limit the prompt reached before the model had answered, when it
+    /// reached one. With an output in `result`, that output is the wrap-up
+    /// answer: the model could call no more tools and may have left work
+    /// undone.
+    pub limit:             Option<PromptLimit>,
 }
 
 /// The final output of a successful prompt.
@@ -1995,8 +2000,16 @@ impl CodingAgent {
                 break;
             };
             let committed_output = totals.committed_turns > 0;
+            let limit = self.inner.last_prompt_limit();
             match self.fail_over(&route, error, committed_output).await {
-                Ok(()) => result = self.inner.continue_prompt(cancel).await,
+                // A new route starts its own budgets, but a prompt that was
+                // wrapping up only has its answer left to give.
+                Ok(()) => {
+                    result = match limit {
+                        Some(limit) => self.inner.continue_wrap_up(limit, cancel).await,
+                        None => self.inner.continue_prompt(cancel).await,
+                    };
+                }
                 Err(build_error) => {
                     result = Err(build_error);
                     break;
@@ -2128,6 +2141,7 @@ impl CodingAgent {
             last_file_touched: totals.last_file_touched,
             route: self.inner.route(),
             compactions: totals.compactions,
+            limit: self.inner.last_prompt_limit(),
         }
     }
 
