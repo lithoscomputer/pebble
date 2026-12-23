@@ -82,6 +82,8 @@ enum Answer {
     Fail,
     /// Waits for the call to be cancelled, then allows it.
     AllowOnceCancelled(Arc<Notify>),
+    /// Waits for the call to be cancelled, then fails.
+    FailOnceCancelled(Arc<Notify>),
 }
 
 struct Service {
@@ -103,6 +105,11 @@ impl ToolApprovalService for Service {
                 asked.notify_one();
                 request.cancellation().cancelled().await;
                 Ok(ApprovalDecision::Allow)
+            }
+            Answer::FailOnceCancelled(asked) => {
+                asked.notify_one();
+                request.cancellation().cancelled().await;
+                Err(ToolSystemError::new("the approval channel closed"))
             }
         }
     }
@@ -236,32 +243,34 @@ async fn nobody_is_asked_and_nothing_runs_when_the_stream_refuses_the_approval()
 
 #[tokio::test]
 async fn an_answer_that_arrives_after_a_cancel_is_not_a_decision() {
-    let journal = Journal::default();
-    let asked = Arc::new(Notify::new());
-    let cancel = CancellationToken::new();
+    for late_answer in [Answer::AllowOnceCancelled, Answer::FailOnceCancelled] {
+        let journal = Journal::default();
+        let asked = Arc::new(Notify::new());
+        let cancel = CancellationToken::new();
 
-    let (result, ()) = tokio::join!(
-        run(
-            &journal,
-            ToolPermission::RequireApproval,
-            Answer::AllowOnceCancelled(Arc::clone(&asked)),
-            None,
-            &cancel,
-        ),
-        async {
-            asked.notified().await;
-            cancel.cancel();
-        }
-    );
+        let (result, ()) = tokio::join!(
+            run(
+                &journal,
+                ToolPermission::RequireApproval,
+                late_answer(Arc::clone(&asked)),
+                None,
+                &cancel,
+            ),
+            async {
+                asked.notified().await;
+                cancel.cancel();
+            }
+        );
 
-    assert!(matches!(result, Err(Error::Interrupted(_))), "{result:?}");
-    assert_eq!(journal.entries(), [
-        "started",
-        "requested",
-        "asked",
-        "cancelled",
-        "completed"
-    ]);
+        assert!(matches!(result, Err(Error::Interrupted(_))), "{result:?}");
+        assert_eq!(journal.entries(), [
+            "started",
+            "requested",
+            "asked",
+            "cancelled",
+            "completed"
+        ]);
+    }
 }
 
 #[tokio::test]

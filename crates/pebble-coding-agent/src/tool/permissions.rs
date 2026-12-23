@@ -156,15 +156,15 @@ async fn ask(
         (ToolApprovalOutcome::Cancelled, None)
     } else {
         match approval.approve(request).await {
+            // A service answers a cancelled call with whatever it has, an
+            // error included, so its answer is nobody's decision.
+            _ if cancelled() => (ToolApprovalOutcome::Cancelled, None),
             Err(error) => (
                 ToolApprovalOutcome::Failed {
                     message: error.message().to_owned(),
                 },
                 Some(error),
             ),
-            // A service answers a cancelled call with whatever it has, so its
-            // answer is nobody's decision.
-            Ok(_) if cancelled() => (ToolApprovalOutcome::Cancelled, None),
             Ok(ApprovalDecision::Allow) => (ToolApprovalOutcome::Allowed, None),
             Ok(ApprovalDecision::Deny { reason }) => (ToolApprovalOutcome::Denied { reason }, None),
         }
