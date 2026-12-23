@@ -33,6 +33,7 @@ use crate::history::History;
 use crate::loop_detection::detect_loop;
 use crate::policy::{CompactionPolicy, ContextPolicy, ContextPreparation};
 use crate::profile::ModelFacts;
+use crate::session_log::SessionCommit;
 use crate::skills::{ExpandedInput, SkillExpansion, expand_skill};
 use crate::subagent::SubagentSupervisor;
 use crate::task_reminder::maybe_task_reminder;
@@ -102,6 +103,11 @@ pub(super) struct CodingAgentBridge {
 /// prompt; the rest are reset by [`ConversationState::begin_prompt`].
 pub(super) struct ConversationState {
     pub(super) history: History,
+    /// How far the last turn's tool calls got, while any lacks its result.
+    pub(super) round_progress: Option<agent::RoundProgress>,
+    /// Where commits are logged, and as which session.
+    emitter: Emitter,
+    session_id: SessionId,
     /// Earliest canonical turn whose model-facing projection needs replacement.
     dirty_from: Option<usize>,
     /// Whether the last applied projection includes a transient task reminder.
@@ -126,9 +132,17 @@ pub(super) struct ConversationState {
 impl ConversationState {
     /// A conversation that starts from `history`, with nothing accumulated.
     /// `files` is the collector this session's children report into.
-    pub(super) fn new(history: History, files: PromptFiles) -> Self {
+    pub(super) fn new(
+        history: History,
+        files: PromptFiles,
+        emitter: Emitter,
+        session_id: SessionId,
+    ) -> Self {
         Self {
             history,
+            round_progress: None,
+            emitter,
+            session_id,
             dirty_from: None,
             projected_reminder: false,
             file_tracker: FileTracker::default(),
@@ -287,12 +301,61 @@ impl ConversationState {
     fn push(&mut self, message: Message) {
         let start = self.history.len();
         self.dirty_from = Some(self.dirty_from.map_or(start, |dirty| dirty.min(start)));
+        match &message {
+            Message::Assistant { tool_calls, .. } => {
+                self.round_progress = (!tool_calls.is_empty()).then(Default::default);
+            }
+            Message::ToolResults { .. } => self.round_progress = None,
+            _ => {}
+        }
+        self.log(|| SessionCommit::Message {
+            message: message.to_stored_message(),
+        });
         self.history.push(message);
     }
 
     pub(super) fn replace_history(&mut self, history: History) {
         self.history = history;
         self.dirty_from = Some(0);
+        self.log(|| SessionCommit::HistoryReplaced {
+            messages: self.history.to_stored_messages(),
+        });
+    }
+
+    /// Takes up a stored conversation, which its log already holds.
+    pub(super) fn restore(
+        &mut self,
+        history: History,
+        round_progress: Option<agent::RoundProgress>,
+    ) {
+        self.history = history;
+        self.round_progress = round_progress;
+        self.dirty_from = Some(0);
+    }
+
+    fn start_call(&mut self, call: &ToolCall) {
+        self.begin_tools();
+        if let Some(progress) = &mut self.round_progress {
+            progress.started.push(call.id.clone());
+        }
+        self.log(|| SessionCommit::ToolStarted {
+            tool_call_id: call.id.clone(),
+        });
+    }
+
+    fn complete_call(&mut self, result: &ToolResult) {
+        if let Some(progress) = &mut self.round_progress {
+            progress.results.push(result.clone());
+        }
+        self.log(|| SessionCommit::ToolCompleted {
+            result: result.clone(),
+        });
+    }
+
+    fn log(&self, commit: impl FnOnce() -> SessionCommit) {
+        if self.emitter.logs_commits() {
+            self.emitter.commit(&self.session_id, commit());
+        }
     }
 
     fn acknowledge_projection(&mut self, messages: &[LlmMessage]) {
@@ -697,7 +760,7 @@ impl agent::EventProjection for CodingAgentBridge {
                 self.state
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .begin_tools();
+                    .start_call(call);
                 self.tools.emit_started(call);
             }
             agent::AgentEvent::ToolCompleted {
@@ -706,6 +769,10 @@ impl agent::EventProjection for CodingAgentBridge {
                 output_stats,
                 metadata,
             } => {
+                self.state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .complete_call(result);
                 self.tools
                     .emit_result(result, *output_stats, *error_kind, metadata);
             }
@@ -1034,12 +1101,13 @@ impl CodingRuntime {
             emitter:       self.emitter.clone(),
             session_id:    self.session_scope.session_id().clone(),
         };
-        let messages = bridge
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .history
-            .to_llm_messages();
+        let (messages, round_progress) = {
+            let state = bridge.state.lock().unwrap_or_else(PoisonError::into_inner);
+            (
+                state.history.to_llm_messages(),
+                state.round_progress.clone(),
+            )
+        };
         let config = agent::AgentConfig {
             max_output_tokens: max_output_tokens(&self.config, &self.model_context.facts),
             reasoning_effort: self.config.reasoning_effort,
@@ -1063,6 +1131,9 @@ impl CodingRuntime {
                 .config(config);
         for middleware in &self.tool_middleware {
             builder = builder.tool_middleware(Arc::clone(middleware));
+        }
+        if let Some(progress) = round_progress {
+            builder = builder.round_progress(progress);
         }
         let agent = builder.build().map_err(Error::AgentBuild)?;
 

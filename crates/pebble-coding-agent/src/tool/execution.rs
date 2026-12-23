@@ -502,6 +502,15 @@ impl agent::ToolMiddleware for CodingToolService {
     ) -> StdResult<agent::ToolOutcome, agent::ToolSystemError> {
         let call_id = request.call().id.clone();
         let tool_name = request.call().name.clone();
+        // A log that did not hold the start would tell a successor that the
+        // call never ran. A log that cannot be written has already stopped
+        // the prompt.
+        if self.emitter.logs_commits() && self.emitter.flush().await.is_err() {
+            return Ok(agent::ToolOutcome::failure(
+                ToolErrorKind::Cancelled,
+                "Cancelled",
+            ));
+        }
         let outcome = next.run(request).await?;
         Ok(self.finish_terminal(&call_id, &tool_name, outcome))
     }

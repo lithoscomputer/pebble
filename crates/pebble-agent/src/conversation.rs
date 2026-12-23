@@ -1,7 +1,43 @@
 //! Explicit projection of committed conversation changes.
 
 use lithos_llm::types::{Message, Response, ToolCall, ToolResult};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// How far the tool calls of a conversation's last assistant message got.
+///
+/// An embedding layer that stores a conversation as it is committed keeps this
+/// beside it, so a tool round that a process left open can be finished by
+/// another through [`AgentBuilder::round_progress`]. Calls are named by their
+/// [`ToolCall::id`]. A call in neither list never started.
+///
+/// [`AgentBuilder::round_progress`]: crate::AgentBuilder::round_progress
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct RoundProgress {
+    /// The calls that started, whether or not they have a result.
+    #[serde(default)]
+    pub started: Vec<String>,
+    /// The results of the calls that completed.
+    #[serde(default)]
+    pub results: Vec<ToolResult>,
+}
+
+impl RoundProgress {
+    /// The result of the call named `call_id`, if it completed.
+    #[must_use]
+    pub fn result(&self, call_id: &str) -> Option<&ToolResult> {
+        self.results
+            .iter()
+            .find(|result| result.tool_call_id == call_id)
+    }
+
+    /// Whether the call named `call_id` started.
+    #[must_use]
+    pub fn has_started(&self, call_id: &str) -> bool {
+        self.started.iter().any(|started| started == call_id)
+    }
+}
 
 /// Projects canonical conversation commits into an embedding layer.
 ///

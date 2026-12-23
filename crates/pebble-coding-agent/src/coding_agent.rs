@@ -39,6 +39,7 @@ use crate::runtime::{
     actor_from_attribution, input_message, steering_message,
 };
 use crate::search::seam::SearchProvider;
+use crate::session_log::SessionLog;
 use crate::skills::SkillExpansion;
 use crate::subagent::SubagentOptions;
 use crate::tool::{RegisteredTool, ToolEnvProvider, ToolRegistrationError};
@@ -890,6 +891,20 @@ impl CodingAgentBuilder {
     /// closes the tree and fails the operation that observed it.
     pub fn event_sink(mut self, sink: Arc<dyn EventSink>) -> Self {
         self.inner = self.inner.event_sink(sink);
+        self
+    }
+
+    /// Logs each commit of the session tree's conversations durably, so that
+    /// another process can take over a prompt this one did not finish.
+    ///
+    /// Rebuild the session with [`SessionRecord::from_log`], then
+    /// [`resume`](CodingAgent::resume) it and call
+    /// [`continue_prompt`](CodingAgent::continue_prompt). A refusal closes the
+    /// tree, as it does for [`event_sink`](Self::event_sink), and
+    /// [`event_sink_timeout`](Self::event_sink_timeout) bounds each append.
+    /// Reinstall the log when resuming.
+    pub fn session_log(mut self, log: Arc<dyn SessionLog>) -> Self {
+        self.inner = self.inner.session_log(log);
         self
     }
 
@@ -1892,6 +1907,13 @@ impl CodingAgent {
     /// completion as [`prompt`](Self::prompt) would. The report is the same
     /// report `prompt` gives.
     ///
+    /// A record rebuilt with [`SessionRecord::from_log`] may also stop in the
+    /// middle of a tool round. The round is finished first: a call that
+    /// completed keeps its result, a call that never started runs now, and a
+    /// call that started without completing is not run again. The model is
+    /// told that its result was lost. [`prompt`](Self::prompt) closes such a
+    /// round too, but answers the calls that never started as `Cancelled`.
+    ///
     /// A resumed agent loads memory, discovers skills, and builds its system
     /// prompt for the model it runs on before this call, so a handoff to
     /// another model asks that model with a prompt written for it.
@@ -1903,8 +1925,8 @@ impl CodingAgent {
     ///
     /// The report contains [`Error::Agent`] carrying
     /// [`AgentError::NothingToContinue`](pebble_agent::AgentError::NothingToContinue)
-    /// when the history is empty or ends with the model's own turn, and
-    /// otherwise the failures `prompt` reports.
+    /// when the history is empty or ends with the model's own turn and no open
+    /// round, and otherwise the failures `prompt` reports.
     pub async fn continue_prompt(&mut self) -> PromptReport {
         self.continue_inner(None).await
     }
@@ -2326,7 +2348,8 @@ impl CodingAgent {
     ///
     /// Take records between prompts, after the prompt's event barrier has
     /// committed the same conversation. Restore one with
-    /// [`CodingAgent::resume`].
+    /// [`CodingAgent::resume`]. To keep a prompt that has not finished,
+    /// install a [`session_log`](CodingAgentBuilder::session_log).
     #[must_use]
     pub fn to_record(&self) -> SessionRecord {
         self.inner.to_record()

@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::SessionScope;
 use crate::control::{AgentControlHandle, CompletionReadiness, Control};
-use crate::conversation::ConversationProjection;
+use crate::conversation::{ConversationProjection, RoundProgress};
 use crate::error::{AgentBuildError, AgentError, Result};
 use crate::event::{AgentEvent, EventHub, EventProjection, FirstOutputKind};
 use crate::integration::{StreamObserver, StreamOutcome, stream_response};
@@ -48,6 +48,13 @@ const DEFAULT_REPLAY_INITIAL_DELAY: Duration = Duration::from_secs(1);
 /// The longest computed wait between replays under the default
 /// [`AgentConfig::turn_replay`].
 const DEFAULT_REPLAY_MAX_DELAY: Duration = Duration::from_secs(60);
+
+/// What the model is told about a call that started and whose result was lost
+/// with the process that ran it.
+///
+/// Model-visible API: the wording is frozen.
+const RESULT_LOST: &str = "The agent restarted while this call was running, so its result was \
+                           lost. The call may or may not have taken effect.";
 
 /// A user message accepted by [`Agent::prompt`], steering, or follow-up.
 ///
@@ -211,6 +218,7 @@ pub struct AgentBuilder {
     model:            String,
     system_prompt:    String,
     messages:         Vec<Message>,
+    round_progress:   Option<RoundProgress>,
     tools:            Vec<Tool>,
     tool_service:     Option<Arc<dyn ToolService>>,
     tool_middleware:  Vec<Arc<dyn ToolMiddleware>>,
@@ -229,6 +237,7 @@ impl AgentBuilder {
             model:            model.into(),
             system_prompt:    String::new(),
             messages:         Vec::new(),
+            round_progress:   None,
             tools:            Vec::new(),
             tool_service:     None,
             tool_middleware:  Vec::new(),
@@ -265,6 +274,25 @@ impl AgentBuilder {
     /// Starts with existing provider-neutral conversation history.
     pub fn messages(mut self, messages: impl IntoIterator<Item = Message>) -> Self {
         self.messages.extend(messages);
+        self
+    }
+
+    /// Says how far the tool calls of the last message got, when the history
+    /// given to [`messages`](Self::messages) ends with an assistant message
+    /// whose calls are not all answered.
+    ///
+    /// The first prompt finishes that round before anything else.
+    /// [`Agent::continue_prompt`] runs the calls that never started;
+    /// [`Agent::prompt`], which brings new input instead, answers them as
+    /// `Cancelled`. Either way a call that completed keeps its result, and a
+    /// call that started without completing is not run again: the model is
+    /// told that its result was lost. An application that knows better edits
+    /// the progress first, by adding the call's result or by dropping it from
+    /// [`started`](RoundProgress::started) so that it runs.
+    ///
+    /// Ignored when the history does not end with tool calls.
+    pub fn round_progress(mut self, progress: RoundProgress) -> Self {
+        self.round_progress = Some(progress);
         self
     }
 
@@ -360,6 +388,7 @@ impl AgentBuilder {
             model: self.model,
             system_prompt: self.system_prompt,
             messages: self.messages,
+            round_progress: self.round_progress,
             tool_system,
             lifecycle: self.lifecycle,
             conversation: self.conversation,
@@ -461,17 +490,20 @@ impl PromptOutcome {
 
 /// One provider-neutral active conversation.
 pub struct Agent {
-    session:       SessionScope,
-    model_service: Arc<dyn ModelService>,
-    model:         String,
-    system_prompt: String,
-    messages:      Vec<Message>,
-    tool_system:   ToolSystem,
-    lifecycle:     Option<Arc<dyn AgentLifecycle>>,
-    conversation:  Option<Arc<dyn ConversationProjection>>,
-    config:        AgentConfig,
-    events:        EventHub,
-    control:       Arc<Control>,
+    session:        SessionScope,
+    model_service:  Arc<dyn ModelService>,
+    model:          String,
+    system_prompt:  String,
+    messages:       Vec<Message>,
+    /// How far the round a previous process left open got, until the first
+    /// prompt finishes it.
+    round_progress: Option<RoundProgress>,
+    tool_system:    ToolSystem,
+    lifecycle:      Option<Arc<dyn AgentLifecycle>>,
+    conversation:   Option<Arc<dyn ConversationProjection>>,
+    config:         AgentConfig,
+    events:         EventHub,
+    control:        Arc<Control>,
 }
 
 impl Agent {
@@ -577,6 +609,7 @@ impl Agent {
             return false;
         }
         self.messages.clear();
+        self.round_progress = None;
         self.control.clear_queues();
         true
     }
@@ -631,14 +664,18 @@ impl Agent {
     /// to completion exactly as [`prompt`](Self::prompt) would, follow-ups
     /// included. Tool calls that already have their results are not run again.
     ///
+    /// A conversation built with [`AgentBuilder::round_progress`] may also end
+    /// with the model's tool calls. Their round is finished first, and it
+    /// counts toward [`AgentConfig::max_tool_rounds`].
+    ///
     /// Dropping the future after work starts permanently closes the agent, as
     /// with `prompt`.
     ///
     /// # Errors
     ///
     /// Returns [`AgentError::NothingToContinue`] when the conversation is
-    /// empty or ends with the model's own message, and otherwise fails as
-    /// `prompt` does.
+    /// empty or ends with the model's own message and no open round, and
+    /// otherwise fails as `prompt` does.
     pub async fn continue_prompt(&mut self) -> Result<PromptOutcome> {
         self.prompt_inner(None, None).await
     }
@@ -663,6 +700,17 @@ impl Agent {
         self.messages
             .last()
             .is_some_and(|message| matches!(message.role(), Role::User | Role::Tool))
+            || !self.open_calls().is_empty()
+    }
+
+    /// The calls of the round a previous process left open, answered or not.
+    fn open_calls(&self) -> Vec<ToolCall> {
+        match self.messages.last() {
+            Some(message) if self.round_progress.is_some() && message.role() == Role::Assistant => {
+                tool_calls(message.content())
+            }
+            _ => Vec::new(),
+        }
     }
 
     #[tracing::instrument(
@@ -725,10 +773,12 @@ impl Agent {
         first_message: Option<UserMessage>,
         prompt_cancel: &CancellationToken,
     ) -> Result<PromptOutcome> {
-        let mut next_message = first_message;
         let mut turn_count = 0;
-        let mut tool_call_count = 0;
-        let mut tool_round_count = 0;
+        let mut tool_call_count = self
+            .finish_open_round(first_message.is_none(), prompt_cancel)
+            .await?;
+        let mut tool_round_count = usize::from(tool_call_count > 0);
+        let mut next_message = first_message;
 
         'prompt: loop {
             if let Some(message) = next_message.take() {
@@ -849,10 +899,16 @@ impl Agent {
                     {
                         Ok(()) => {}
                         Err(source) => {
-                            let calls = tool_calls(&response);
+                            let calls = tool_calls(&response.content);
                             if !calls.is_empty() {
-                                let results =
-                                    self.answer_calls_as_cancelled(turn, &calls, &tools).await;
+                                let results = self
+                                    .answer_calls_as_cancelled(
+                                        turn,
+                                        &calls,
+                                        &tools,
+                                        &RoundProgress::default(),
+                                    )
+                                    .await;
                                 self.commit_tool_results(&calls, &results, true);
                             }
                             return Err(AgentError::Lifecycle { source });
@@ -860,7 +916,7 @@ impl Agent {
                     }
                 }
 
-                let calls = tool_calls(&response);
+                let calls = tool_calls(&response.content);
                 if calls.is_empty() {
                     // An answer opens nothing, so the abort can land here.
                     if prompt_cancel.is_cancelled() {
@@ -928,7 +984,9 @@ impl Agent {
                 if let Some(limit) = self.config.max_tool_rounds
                     && tool_round_count >= limit
                 {
-                    let results = self.answer_calls_as_cancelled(turn, &calls, &tools).await;
+                    let results = self
+                        .answer_calls_as_cancelled(turn, &calls, &tools, &RoundProgress::default())
+                        .await;
                     self.commit_tool_results(&calls, &results, true);
                     self.emit(AgentEvent::ToolRoundsExhausted { limit });
                     return Err(AgentError::ToolRoundsExhausted { limit });
@@ -937,7 +995,14 @@ impl Agent {
                 tool_call_count += calls.len();
 
                 let execution = self
-                    .execute_tools(turn, &calls, &tools, prompt_cancel, &round_cancel)
+                    .execute_tools(
+                        turn,
+                        &calls,
+                        &tools,
+                        &RoundProgress::default(),
+                        prompt_cancel,
+                        &round_cancel,
+                    )
                     .await;
                 let cancelled = prompt_cancel.is_cancelled() || round_cancel.is_cancelled();
                 self.commit_tool_results(&calls, &execution.results, cancelled);
@@ -968,6 +1033,45 @@ impl Agent {
                 tool_call_count,
             });
         }
+    }
+
+    /// Finishes the tool round a previous process left open, if there is one,
+    /// and returns how many of its calls ran here.
+    ///
+    /// Without `run_unstarted`, or when the round budget is zero, the calls
+    /// that never started are answered as `Cancelled`.
+    async fn finish_open_round(
+        &mut self,
+        run_unstarted: bool,
+        prompt_cancel: &CancellationToken,
+    ) -> Result<usize> {
+        let calls = self.open_calls();
+        if calls.is_empty() {
+            return Ok(0);
+        }
+        let tools = self.discover_tools(0).await?;
+        let progress = self.round_progress.take().unwrap_or_default();
+        let round_cancel = self.control.round_cancel();
+        if !run_unstarted || self.config.max_tool_rounds == Some(0) {
+            let results = self
+                .answer_calls_as_cancelled(0, &calls, &tools, &progress)
+                .await;
+            self.commit_tool_results(&calls, &results, true);
+            return Ok(0);
+        }
+
+        let execution = self
+            .execute_tools(0, &calls, &tools, &progress, prompt_cancel, &round_cancel)
+            .await;
+        let cancelled = prompt_cancel.is_cancelled() || round_cancel.is_cancelled();
+        self.commit_tool_results(&calls, &execution.results, cancelled);
+        if let Some(source) = execution.system_error {
+            return Err(AgentError::ToolSystem { source });
+        }
+        Ok(calls
+            .iter()
+            .filter(|call| progress.result(&call.id).is_none() && !progress.has_started(&call.id))
+            .count())
     }
 
     async fn discover_tools(&self, turn: usize) -> Result<ToolCatalog> {
@@ -1072,16 +1176,18 @@ impl Agent {
         }
     }
 
-    /// Answers every call as `Cancelled` without running one.
+    /// Answers every call `progress` leaves open as `Cancelled` without
+    /// running one.
     async fn answer_calls_as_cancelled(
         &self,
         turn: usize,
         calls: &[ToolCall],
         tools: &ToolCatalog,
+        progress: &RoundProgress,
     ) -> Vec<ToolResult> {
         let fired = CancellationToken::new();
         fired.cancel();
-        self.execute_tools(turn, calls, tools, &fired, &fired)
+        self.execute_tools(turn, calls, tools, progress, &fired, &fired)
             .await
             .results
     }
@@ -1149,6 +1255,7 @@ impl Agent {
         turn: usize,
         calls: &[ToolCall],
         tools: &ToolCatalog,
+        progress: &RoundProgress,
         prompt_cancel: &CancellationToken,
         round_cancel: &CancellationToken,
     ) -> ToolRoundExecution {
@@ -1159,7 +1266,7 @@ impl Agent {
         if prompt_cancel.is_cancelled() || round_cancel.is_cancelled() {
             cancel.cancel();
         }
-        let running = self.schedule_tools(turn, calls, tools, &cancel);
+        let running = self.schedule_tools(turn, calls, tools, progress, &cancel);
         tokio::pin!(running);
 
         let mut prompt_cancelled = false;
@@ -1185,6 +1292,7 @@ impl Agent {
         turn: usize,
         calls: &[ToolCall],
         tools: &ToolCatalog,
+        progress: &RoundProgress,
         cancel: &CancellationToken,
     ) -> Vec<ExecutedCall> {
         let exclusive = calls.iter().position(|call| {
@@ -1195,10 +1303,12 @@ impl Agent {
         if let Some(exclusive) = exclusive {
             let mut results = Vec::with_capacity(calls.len());
             for (index, call) in calls.iter().enumerate() {
-                if cancel.is_cancelled() {
+                if let Some(answered) = self.answer_from_progress(call, progress) {
+                    results.push(answered);
+                } else if cancel.is_cancelled() {
                     results.push(ExecutedCall::completed(cancelled_tool_result(call)));
                 } else if index == exclusive {
-                    results.push(self.execute_tool(turn, call, tools, cancel).await);
+                    results.push(self.execute_tool(turn, call, tools, progress, cancel).await);
                 } else {
                     results.push(self.refuse_exclusive_peer(call));
                 }
@@ -1214,14 +1324,14 @@ impl Agent {
         if sequential {
             let mut results = Vec::with_capacity(calls.len());
             for call in calls {
-                results.push(self.execute_tool(turn, call, tools, cancel).await);
+                results.push(self.execute_tool(turn, call, tools, progress, cancel).await);
             }
             results
         } else {
             join_all(
                 calls
                     .iter()
-                    .map(|call| self.execute_tool(turn, call, tools, cancel)),
+                    .map(|call| self.execute_tool(turn, call, tools, progress, cancel)),
             )
             .await
         }
@@ -1237,8 +1347,12 @@ impl Agent {
         turn: usize,
         call: &ToolCall,
         tools: &ToolCatalog,
+        progress: &RoundProgress,
         cancel: &CancellationToken,
     ) -> ExecutedCall {
+        if let Some(answered) = self.answer_from_progress(call, progress) {
+            return answered;
+        }
         // A call that finds its round already cancelled is answered without
         // starting, and publishes nothing: there was no execution to report.
         if cancel.is_cancelled() {
@@ -1266,6 +1380,28 @@ impl Agent {
                 )
             }
         }
+    }
+
+    /// Answers a call that a previous process already started, without running
+    /// it again. A call that never started has no answer here.
+    ///
+    /// A result that survived was published when the call completed. A lost
+    /// one was not, so its end is published now.
+    fn answer_from_progress(
+        &self,
+        call: &ToolCall,
+        progress: &RoundProgress,
+    ) -> Option<ExecutedCall> {
+        if let Some(result) = progress.result(&call.id) {
+            return Some(ExecutedCall::completed(result.clone()));
+        }
+        progress.has_started(&call.id).then(|| {
+            self.complete_tool(
+                call,
+                ToolOutcome::failure(ToolErrorKind::Cancelled, RESULT_LOST),
+                None,
+            )
+        })
     }
 
     fn refuse_exclusive_peer(&self, call: &ToolCall) -> ExecutedCall {
@@ -1417,9 +1553,8 @@ fn cancelled_tool_result(call: &ToolCall) -> ToolResult {
     ToolOutcome::failure(ToolErrorKind::Cancelled, CANCELLED).into_result(call)
 }
 
-fn tool_calls(response: &Response) -> Vec<ToolCall> {
-    response
-        .content
+fn tool_calls(content: &[ContentPart]) -> Vec<ToolCall> {
+    content
         .iter()
         .filter_map(|part| match part {
             ContentPart::ToolCall(call) => Some(call.clone()),
@@ -1882,6 +2017,141 @@ mod tests {
             "no user message was committed: {events:?}"
         );
         assert!(matches!(events.first(), Some(AgentEvent::PromptStarted)));
+    }
+
+    /// An agent whose history ends with three calls to `inspect`, the first
+    /// completed and the second only started, and the ids of the calls it
+    /// runs itself.
+    fn agent_with_an_open_round(
+        scheduling: ToolScheduling,
+        model: ScriptedModel,
+    ) -> (Agent, Arc<Mutex<Vec<String>>>) {
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&ran);
+        let tool = Tool::function(
+            "inspect",
+            "Inspect",
+            json!({"type": "object"}),
+            move |context, _arguments| {
+                log.lock()
+                    .expect("the run lock is healthy")
+                    .push(context.tool_call_id().to_owned());
+                async { Ok("ran here".into()) }
+            },
+        )
+        .expect("the inspect tool is valid")
+        .with_scheduling(scheduling);
+        let calls = ["done", "lost", "unstarted"]
+            .map(|id| ContentPart::ToolCall(ToolCall::function(id, "inspect", json!({}))));
+        let progress = RoundProgress {
+            started: vec!["done".to_owned(), "lost".to_owned()],
+            results: vec![ToolResult {
+                tool_call_id: "done".to_owned(),
+                name:         Some("inspect".to_owned()),
+                content:      vec![ContentPart::Text {
+                    text: "ran before".to_owned(),
+                }],
+                is_error:     false,
+            }],
+        };
+        let agent = Agent::builder(model, "test/model")
+            .tools([tool])
+            .messages([
+                Message::text(Role::User, "work"),
+                Message::new(Role::Assistant, calls),
+            ])
+            .round_progress(progress)
+            .build()
+            .expect("the agent builds");
+        (agent, ran)
+    }
+
+    /// The tool results in `message`, as `(call id, text)`.
+    fn answers(message: &Message) -> Vec<(&str, &str)> {
+        message
+            .content()
+            .iter()
+            .filter_map(|part| match part {
+                ContentPart::ToolResult(result) => match result.content.as_slice() {
+                    [ContentPart::Text { text }] => {
+                        Some((result.tool_call_id.as_str(), text.as_str()))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_open_round_is_finished_before_the_model_is_asked_again() {
+        for (scheduling, unstarted) in [
+            (ToolScheduling::Concurrent, "ran here"),
+            (ToolScheduling::Sequential, "ran here"),
+            // The first call holds the round for itself, so its peers are
+            // refused here as they were when the round began.
+            (
+                ToolScheduling::ExclusiveRound,
+                "this tool did not run because an exclusive tool must run alone in its round",
+            ),
+        ] {
+            let (model, requests) = ScriptedModel::recording([text_response("finished")]);
+            let (mut agent, ran) = agent_with_an_open_round(scheduling, model);
+            let mut events = agent.subscribe();
+
+            let outcome = agent
+                .continue_prompt()
+                .await
+                .expect("the continuation succeeds");
+
+            assert_eq!(outcome.text(), "finished");
+            let requests = requests.lock().expect("the request lock is healthy");
+            let results = requests[0].messages().last().expect("a tool message");
+            assert_eq!(
+                answers(results),
+                [
+                    ("done", "ran before"),
+                    ("lost", RESULT_LOST),
+                    ("unstarted", unstarted)
+                ],
+                "{scheduling:?}"
+            );
+            let ran = ran.lock().expect("the run lock is healthy").clone();
+            assert!(
+                ran.iter().all(|id| id == "unstarted"),
+                "{scheduling:?} ran {ran:?}"
+            );
+            let completed: Vec<_> = drained(&mut events)
+                .into_iter()
+                .filter_map(|event| match event {
+                    AgentEvent::ToolCompleted { result, .. } => Some(result.tool_call_id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                completed,
+                ["lost", "unstarted"],
+                "the surviving result was published when its call completed"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_open_round_keeps_the_results_it_had() {
+        let (mut agent, ran) =
+            agent_with_an_open_round(ToolScheduling::Concurrent, ScriptedModel::new([]));
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let outcome = agent.continue_prompt_with_cancellation(&cancel).await;
+
+        assert!(matches!(outcome, Err(AgentError::Aborted)), "{outcome:?}");
+        assert_eq!(answers(agent.messages().last().expect("a tool message")), [
+            ("done", "ran before"),
+            ("lost", RESULT_LOST),
+            ("unstarted", CANCELLED)
+        ]);
+        assert!(ran.lock().expect("the run lock is healthy").is_empty());
     }
 
     #[tokio::test]

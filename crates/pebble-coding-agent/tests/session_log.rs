@@ -1,0 +1,423 @@
+//! Taking over an unfinished prompt from the session log, through the public
+//! API.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use lithos_llm::Client;
+use lithos_llm::types::{ContentPart, ToolCall, ToolResult};
+use pebble_agent::{AgentError, SessionId, SessionScope, ToolScheduling};
+use pebble_coding_agent::environment::Environment;
+use pebble_coding_agent::events::{EventSinkError, Usage};
+use pebble_coding_agent::state::{
+    SessionCommit, SessionLog, SessionLogEntry, SessionRecord, StoredMessage,
+};
+use pebble_coding_agent::test_support::{
+    MockEnvironment, ScriptedCall, ScriptedCompletion, ScriptedProvider, client_from,
+    multi_tool_call_response, scripted_client, text_response, tool_call_response,
+};
+use pebble_coding_agent::tools::RegisteredTool;
+use pebble_coding_agent::{CodingAgent, CompactionOptions, Error, ResumeMode, ShutdownReason};
+use serde_json::json;
+
+fn environment() -> Arc<dyn Environment> {
+    Arc::new(MockEnvironment::linux())
+}
+
+/// One thing that happened, in the order it happened.
+#[derive(Clone, Debug)]
+enum Happened {
+    /// The log took an entry, kept as an application would store it.
+    Logged(String),
+    /// The named call took effect.
+    Effect(String),
+}
+
+/// A log and the tool effects around it, on one timeline.
+#[derive(Clone, Default)]
+struct Timeline(Arc<Mutex<Vec<Happened>>>);
+
+impl Timeline {
+    fn push(&self, happened: Happened) {
+        self.0
+            .lock()
+            .expect("the timeline lock is healthy")
+            .push(happened);
+    }
+
+    fn all(&self) -> Vec<Happened> {
+        self.0.lock().expect("the timeline lock is healthy").clone()
+    }
+
+    /// A tool whose only effect is to be on this timeline. It runs in call
+    /// order, so a round can stop between two calls.
+    fn effect_tool(&self) -> RegisteredTool {
+        let timeline = self.clone();
+        RegisteredTool::function(
+            "effect",
+            "Takes effect",
+            json!({"type": "object"}),
+            move |context, _arguments| {
+                let call_id = context.tool_call_id().unwrap_or_default().to_owned();
+                timeline.push(Happened::Effect(call_id.clone()));
+                async move { Ok(format!("{call_id} done")) }
+            },
+        )
+        .with_scheduling(ToolScheduling::Sequential)
+    }
+}
+
+#[async_trait]
+impl SessionLog for Timeline {
+    async fn append(&self, entry: &SessionLogEntry) -> Result<(), EventSinkError> {
+        let line = serde_json::to_string(entry).map_err(|error| {
+            EventSinkError::new("the entry did not serialize").with_source(error)
+        })?;
+        self.push(Happened::Logged(line));
+        Ok(())
+    }
+}
+
+fn entries(timeline: &[Happened]) -> Vec<SessionLogEntry> {
+    timeline
+        .iter()
+        .filter_map(|happened| match happened {
+            Happened::Logged(line) => {
+                Some(serde_json::from_str(line).expect("the stored entry parses"))
+            }
+            Happened::Effect(_) => None,
+        })
+        .collect()
+}
+
+fn effects(timeline: &[Happened], call_id: &str) -> usize {
+    timeline
+        .iter()
+        .filter(|happened| matches!(happened, Happened::Effect(id) if id == call_id))
+        .count()
+}
+
+/// The results the conversation holds, as `(call id, text, is error)`.
+fn results(record: &SessionRecord) -> Vec<(String, String, bool)> {
+    record
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            StoredMessage::ToolResults { results, .. } => Some(results),
+            _ => None,
+        })
+        .flatten()
+        .map(|result| {
+            let text = result
+                .content
+                .iter()
+                .filter_map(|part| match part {
+                    ContentPart::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            (result.tool_call_id.clone(), text, result.is_error)
+        })
+        .collect()
+}
+
+async fn build(client: Client, timeline: &Timeline) -> CodingAgent {
+    CodingAgent::builder(client, environment())
+        .model("test/model")
+        .tools([timeline.effect_tool()])
+        .session_log(Arc::new(timeline.clone()))
+        .build()
+        .await
+        .expect("the agent builds")
+}
+
+/// Stops a process at every point of a two-call round and lets another take
+/// over from what the log held at that point.
+#[tokio::test]
+async fn a_takeover_at_any_point_finishes_the_prompt_and_repeats_no_effect() {
+    let first = Timeline::default();
+    let (client, _) = scripted_client(vec![
+        ScriptedCall::response(multi_tool_call_response(vec![
+            ("effect", "call_1", json!({})),
+            ("effect", "call_2", json!({})),
+        ])),
+        ScriptedCall::response(text_response("done")),
+    ]);
+    let mut agent = build(client, &first).await;
+    let session_id = agent.session().session_id().clone();
+    let before_prompt = first.all().len();
+    agent
+        .prompt("go")
+        .await
+        .result
+        .expect("the prompt succeeds");
+    agent
+        .shutdown(ShutdownReason::Completed)
+        .await
+        .expect("the agent shuts down");
+    let whole = first.all();
+
+    let mut lost = 0;
+    let mut finished = 0;
+    for stop in before_prompt + 1..=whole.len() {
+        let held = &whole[..stop];
+        let record = SessionRecord::from_log(&session_id, entries(held))
+            .expect("the log opened the session");
+        let second = Timeline::default();
+        let (client, provider) =
+            scripted_client(vec![ScriptedCall::response(text_response("taken over"))]);
+        let was_asked = record
+            .messages
+            .iter()
+            .any(|message| matches!(message, StoredMessage::Assistant { .. }));
+        let mut successor =
+            CodingAgent::resume(client, environment(), record, ResumeMode::RecordedModel)
+                .tools([second.effect_tool()])
+                .session_log(Arc::new(second.clone()))
+                .build()
+                .await
+                .expect("the record resumes");
+        let outcome = successor.continue_prompt().await.result;
+
+        if let Err(error) = &outcome {
+            assert!(
+                matches!(error, Error::Agent(AgentError::NothingToContinue)),
+                "stopped at {stop}: {error:?}"
+            );
+            assert_eq!(provider.call_count(), 0);
+            finished += 1;
+        }
+        for call_id in ["call_1", "call_2"] {
+            let total = effects(held, call_id) + effects(&second.all(), call_id);
+            assert!(total <= 1, "{call_id} repeated when stopped at {stop}");
+            if !was_asked {
+                continue;
+            }
+            let record = successor.to_record();
+            let answers: Vec<_> = results(&record)
+                .into_iter()
+                .filter(|(id, ..)| id == call_id)
+                .collect();
+            let [(_, text, is_error)] = answers.as_slice() else {
+                panic!("{call_id} has one answer when stopped at {stop}: {answers:?}");
+            };
+            if *is_error {
+                assert!(text.contains("its result was lost"), "{text}");
+                lost += 1;
+            } else {
+                assert_eq!(*text, format!("{call_id} done"));
+                assert_eq!(total, 1, "{call_id} ran when stopped at {stop}");
+            }
+        }
+
+        // The successor's own log is enough for a third process.
+        let live = successor.to_record();
+        let third = SessionRecord::from_log(&session_id, entries(&second.all()))
+            .expect("the successor opened the session again");
+        assert_eq!(third.messages, stored(&live));
+        assert_eq!(third.round_progress, None);
+        successor
+            .shutdown(ShutdownReason::Completed)
+            .await
+            .expect("the successor shuts down");
+    }
+    // Each call is lost at two stops: once its start is held, and once its
+    // effect is.
+    assert_eq!(lost, 4);
+    assert_eq!(finished, 1, "only the whole log leaves nothing to continue");
+}
+
+/// The record's messages at the precision they are stored with.
+fn stored(record: &SessionRecord) -> Vec<StoredMessage> {
+    let json = serde_json::to_string(&record.messages).expect("the messages serialize");
+    serde_json::from_str(&json).expect("the messages parse")
+}
+
+#[tokio::test]
+async fn new_input_after_a_takeover_closes_the_open_round_without_running_it() {
+    let mut record = SessionRecord::new(SessionScope::root(SessionId::new("ses_open")));
+    record.provider = Some("test".into());
+    record.model = Some("model".into());
+    let mut open = entry("ses_open", SessionCommit::Opened {
+        record: Box::new(record),
+    });
+    open.event_seq = 7;
+    let calls = StoredMessage::Assistant {
+        content:        String::new(),
+        tool_calls:     ["call_1", "call_2"]
+            .map(|id| ToolCall::function(id, "effect", json!({})))
+            .into(),
+        provider_parts: Vec::new(),
+        usage:          Usage::default(),
+        response_id:    String::new(),
+        timestamp:      UNIX_EPOCH,
+    };
+    let record = SessionRecord::from_log(&SessionId::new("ses_open"), [
+        open,
+        entry("ses_open", SessionCommit::Message { message: calls }),
+        entry("ses_child", SessionCommit::ToolStarted {
+            tool_call_id: "call_2".into(),
+        }),
+        entry("ses_open", SessionCommit::ToolStarted {
+            tool_call_id: "call_1".into(),
+        }),
+        entry("ses_open", SessionCommit::ToolCompleted {
+            result: ToolResult {
+                tool_call_id: "call_1".into(),
+                name:         Some("effect".into()),
+                content:      vec![ContentPart::Text {
+                    text: "call_1 done".into(),
+                }],
+                is_error:     false,
+            },
+        }),
+    ])
+    .expect("the log opened the session");
+    assert_eq!(record.last_event_seq, 7);
+
+    let timeline = Timeline::default();
+    let (client, _) = scripted_client(vec![ScriptedCall::response(text_response("ok"))]);
+    let mut agent = CodingAgent::resume(client, environment(), record, ResumeMode::RecordedModel)
+        .tools([timeline.effect_tool()])
+        .build()
+        .await
+        .expect("the record resumes");
+
+    agent
+        .prompt("do something else")
+        .await
+        .result
+        .expect("the prompt succeeds");
+
+    assert_eq!(results(&agent.to_record()), [
+        ("call_1".to_owned(), "call_1 done".to_owned(), false),
+        ("call_2".to_owned(), "Cancelled".to_owned(), true),
+    ]);
+    assert!(timeline.all().is_empty(), "no call ran");
+    agent
+        .shutdown(ShutdownReason::Completed)
+        .await
+        .expect("the agent shuts down");
+}
+
+#[tokio::test]
+async fn compaction_reaches_the_log() {
+    let timeline = Timeline::default();
+    let (client, _) = client_from(
+        ScriptedProvider::new(vec![
+            ScriptedCall::response(text_response("one")),
+            ScriptedCall::response(text_response("two")),
+        ])
+        .completing(vec![ScriptedCompletion::response(text_response(
+            "a summary of the work so far",
+        ))]),
+    );
+    let mut agent = build(client, &timeline).await;
+    for input in ["first", "second"] {
+        agent
+            .prompt(input)
+            .await
+            .result
+            .expect("the prompt succeeds");
+    }
+    agent
+        .compact(CompactionOptions::new().preserve_turns(1))
+        .await
+        .expect("the compaction succeeds");
+    let live = agent.to_record();
+    agent
+        .shutdown(ShutdownReason::Completed)
+        .await
+        .expect("the agent shuts down");
+
+    let record = SessionRecord::from_log(live.scope.session_id(), entries(&timeline.all()))
+        .expect("the log opened the session");
+
+    assert!(
+        record
+            .messages
+            .iter()
+            .any(|message| matches!(message, StoredMessage::Compaction { .. })),
+        "{:?}",
+        record.messages
+    );
+    assert_eq!(record.messages, stored(&live));
+}
+
+/// A log that refuses the first tool start it is given.
+struct RefusesStarts;
+
+#[async_trait]
+impl SessionLog for RefusesStarts {
+    async fn append(&self, entry: &SessionLogEntry) -> Result<(), EventSinkError> {
+        match entry.commit {
+            SessionCommit::ToolStarted { .. } => Err(EventSinkError::new("the disk is full")),
+            _ => Ok(()),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_call_the_log_could_not_record_does_not_run() {
+    let timeline = Timeline::default();
+    let (client, _) = scripted_client(vec![ScriptedCall::response(tool_call_response(
+        "effect",
+        "call_1",
+        json!({}),
+    ))]);
+    let mut agent = CodingAgent::builder(client, environment())
+        .model("test/model")
+        .tools([timeline.effect_tool()])
+        .session_log(Arc::new(RefusesStarts))
+        .build()
+        .await
+        .expect("the agent builds");
+
+    let report = agent.prompt("go").await;
+
+    assert!(
+        matches!(&report.result, Err(Error::EventSink(error)) if error.message() == "the disk is full"),
+        "{:?}",
+        report.result
+    );
+    assert!(timeline.all().is_empty(), "the call did not run");
+    assert!(matches!(
+        agent.prompt("again").await.result,
+        Err(Error::SessionClosed)
+    ));
+}
+
+fn entry(session_id: &str, commit: SessionCommit) -> SessionLogEntry {
+    let mut entry: SessionLogEntry = serde_json::from_value(json!({
+        "stream_id": "ses_open",
+        "session_id": session_id,
+        "event_seq": 0,
+        "timestamp": "2026-01-01T00:00:00.500Z",
+        "commit": {"kind": "tool_started", "tool_call_id": ""},
+    }))
+    .expect("the entry parses");
+    entry.commit = commit;
+    entry
+}
+
+#[test]
+fn an_entry_keeps_its_serialized_shape() {
+    let entry = entry("ses_open", SessionCommit::ToolStarted {
+        tool_call_id: "call_1".into(),
+    });
+    assert_eq!(
+        entry.timestamp,
+        UNIX_EPOCH + Duration::from_millis(1_767_225_600_500)
+    );
+    assert_eq!(
+        serde_json::to_value(&entry).expect("the entry serializes"),
+        json!({
+            "stream_id": "ses_open",
+            "session_id": "ses_open",
+            "event_seq": 0,
+            "timestamp": "2026-01-01T00:00:00.500Z",
+            "commit": {"kind": "tool_started", "tool_call_id": "call_1"},
+        })
+    );
+}

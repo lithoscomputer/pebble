@@ -80,6 +80,59 @@ through `ResumeMode::UseModel`, is asked again on the history as it stands and
 repeats no tool effect. A history that ends with the model's own answer has
 nothing to continue, and the report says so.
 
+### Take over a prompt in another process
+
+A record is taken between prompts, so on its own it loses the prompt under way
+when a process stops. `CodingAgentBuilder::session_log` installs a
+`pebble_coding_agent::state::SessionLog`, which receives an entry each time a
+conversation in the session tree changes: the session opened, a turn was
+committed, compaction replaced the history, a tool call started, a tool call
+completed. Another process reads the entries back in order and carries on:
+
+```rust,no_run
+use std::sync::Arc;
+
+use lithos_llm::Client;
+use pebble_coding_agent::environment::Environment;
+use pebble_coding_agent::state::{SessionLog, SessionLogEntry, SessionRecord};
+use pebble_coding_agent::{CodingAgent, ResumeMode, SessionId};
+
+async fn take_over(
+    client: Client,
+    environment: Arc<dyn Environment>,
+    log: Arc<dyn SessionLog>,
+    session_id: &SessionId,
+    entries: Vec<SessionLogEntry>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let record = SessionRecord::from_log(session_id, entries)
+        .ok_or("the log never opened this session")?;
+    let mut agent = CodingAgent::resume(client, environment, record, ResumeMode::RecordedModel)
+        .session_log(log)
+        .build()
+        .await?;
+    let report = agent.continue_prompt().await;
+    println!("{:?}", report.result?.text);
+    Ok(())
+}
+```
+
+If the first process stopped in the middle of a tool round, `continue_prompt`
+finishes the round before it asks the model again. A call that completed keeps
+its result. A call that never started runs. A call that started without
+completing is not run again, and the model is told that its result was lost.
+The record's `round_progress` holds these facts, so an application that knows
+what became of a call can add its result there, or drop the call from `started`
+to have it run, before it resumes. `prompt` closes the open round too, and
+answers the calls that never started as `Cancelled`.
+
+Three things stay with the application. It makes sure that the first process
+has stopped before another takes over, because nothing in Pebble keeps two from
+running one session. It resumes subagents itself or lets them go: their entries
+are in the log under their own session IDs, and the parent's call that was
+waiting for one is a call whose result was lost. And it keeps queued steering
+and follow-ups, which reach the log only once they are committed. The budgets
+in `CodingAgentOptions` start over with the continued prompt.
+
 ### Model Context Protocol (MCP) servers
 
 `CodingAgentBuilder::mcp_servers`, behind the `mcp` feature, names the MCP
@@ -368,6 +421,15 @@ finishing a prompt both wait for their events to reach the sink. Use
 `CodingAgent::flush_events` for an explicit durability boundary and
 `CodingAgent::committed_event_seq` to read its committed cursor.
 
+Events are for views and accounts; they do not hold enough to rebuild a
+conversation. A `SessionLog` does, and it is written by the same writer, in
+order with the events and under the same limits: a refused or slow append
+closes the tree as a refused event does. With a log installed, each tool call
+also waits for its start to be durable before it takes effect. Entries hold
+tool output and provider reasoning as the model sees them, without the
+redaction events get, so store the log with the care a session record needs.
+See [taking over a prompt](#take-over-a-prompt-in-another-process).
+
 ### Tool permissions
 
 **Tool middleware, if the agent should not do everything.** Pebble installs no
@@ -576,7 +638,12 @@ and depth. This build requires version 5: `SessionRecord::is_supported` is
 false for any other version and resuming one fails with
 `CodingAgentBuildError::UnsupportedRecord`, so an older record is refused
 rather than read back as nothing used, and no ancestry is inferred from it.
-Warm exports preserve the same scope.
+Warm exports preserve the same scope. The optional `round_progress` appears only
+in a record that stops in the middle of a tool round. A build from before it
+ignores the member and cannot continue such a record.
+
+`pebble_coding_agent::state::SessionLogEntry` is public API as well, and
+evolves the way events do.
 
 Ignoring an unknown member is free; tolerating an unknown *variant* is the
 reader's own work, because a variant a build has never heard of fails the whole

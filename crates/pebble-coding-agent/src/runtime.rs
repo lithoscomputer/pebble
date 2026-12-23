@@ -54,6 +54,7 @@ use crate::profile::{AgentProfile, EnvContext, ModelFacts};
 use crate::prompt_transform::{SystemPromptContext, SystemPromptTransform};
 use crate::record::{SESSION_RECORD_FORMAT_VERSION, SessionRecord};
 use crate::redact::Redactor;
+use crate::session_log::SessionCommit;
 use crate::skills::{Skill, SkillExpansion, discover_skills};
 use crate::subagent::{SubagentEventCallback, SubagentSupervisor};
 use crate::tool::{ToolDefinitionWithSource, ToolEnvProvider, ToolRegistry};
@@ -328,9 +329,10 @@ impl CodingRuntime {
             }
         }
 
-        session
-            .conversation()
-            .replace_history(History::from_stored_messages(&record.messages));
+        session.conversation().restore(
+            History::from_stored_messages(&record.messages),
+            record.round_progress,
+        );
         Ok(session)
     }
 
@@ -389,6 +391,7 @@ impl CodingRuntime {
     /// builder names are started and announced by the build, as a fresh
     /// agent's are.
     pub(crate) async fn start_from_warm_state(&mut self) -> Result<()> {
+        self.log_opened();
         self.emit(CodingEvent::SessionStarted {
             provider: Some(self.model_context.provider.clone()),
             model:    Some(self.model_context.model.clone()),
@@ -438,8 +441,23 @@ impl CodingRuntime {
         record.model = Some(self.model_context.model.clone());
         record.created_at = self.created_at;
         record.last_event_seq = self.emitter.committed_seq();
-        record.messages = self.conversation().history.to_stored_messages();
+        let conversation = self.conversation();
+        record.messages = conversation.history.to_stored_messages();
         record
+            .round_progress
+            .clone_from(&conversation.round_progress);
+        drop(conversation);
+        record
+    }
+
+    /// Opens this session in the log with the record it starts from.
+    fn log_opened(&self) {
+        if self.emitter.logs_commits() {
+            self.emitter
+                .commit(self.session_scope.session_id(), SessionCommit::Opened {
+                    record: Box::new(self.to_record()),
+                });
+        }
     }
 
     /// Loads what the session was told, and captures where it is working.
@@ -469,6 +487,7 @@ impl CodingRuntime {
     pub(crate) async fn initialize(&mut self) -> Result<()> {
         let cancel = self.cancel_token.clone();
 
+        self.log_opened();
         self.emit(CodingEvent::SessionStarted {
             provider: Some(self.model_context.provider.clone()),
             model:    Some(self.model_context.model.clone()),
