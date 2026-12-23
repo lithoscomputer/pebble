@@ -1923,10 +1923,13 @@ impl CodingAgent {
     /// A prompt that stopped after it reached a limit, but before its wrap-up
     /// answer, is asked for that answer only: it can call no tool, and the
     /// calls of an open round that never started are answered as `Cancelled`.
-    /// Under a wall-clock timeout the answer is due when it was before, and
-    /// once that time has passed this fails with
+    /// Any other prompt starts its count of model turns and tool rounds over.
+    ///
+    /// Under a wall-clock timeout, the prompt has the time it had left. The
+    /// time it ran before counts, in this process or another, and the time in
+    /// between does not. The same goes for the seconds a wrap-up gets: when
+    /// they are used up, this fails with
     /// [`InterruptReason::WallClockTimeout`](crate::InterruptReason::WallClockTimeout).
-    /// Any other prompt starts its budgets over.
     ///
     /// A resumed agent loads memory, discovers skills, and builds its system
     /// prompt for the model it runs on before this call, so a handoff to
@@ -2031,8 +2034,6 @@ impl CodingAgent {
                 break;
             };
             let committed_output = totals.committed_turns > 0;
-            // The next route starts its own budgets, unless the prompt was
-            // wrapping up: its record then says that only the answer is left.
             match self.fail_over(&route, error, committed_output).await {
                 Ok(()) => result = self.inner.continue_prompt(cancel).await,
                 Err(build_error) => {
@@ -2092,6 +2093,11 @@ impl CodingAgent {
         // not to the runtime that happened to hold them.
         let pending = self.control.target().session.take_pending_input();
         let mut record = self.inner.to_record();
+        // The next route starts its own budgets, unless the prompt was wrapping
+        // up: then only the answer is left, in the time that is left.
+        if record.wrap_up.is_none() {
+            record.time_used_ms = None;
+        }
         let continuation = continuation_of(&record, committed_output);
         let _ = self.inner.shutdown(ShutdownReason::Error).await;
         // The close is in the stream now; the replacement numbers past it.

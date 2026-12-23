@@ -2,7 +2,7 @@
 //! API.
 
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use lithos_llm::Client;
@@ -26,7 +26,7 @@ use pebble_coding_agent::{
 };
 use serde_json::json;
 use tokio::sync::Notify;
-use tokio::time::Instant;
+use tokio::time::{Instant, sleep};
 
 fn environment() -> Arc<dyn Environment> {
     Arc::new(MockEnvironment::linux())
@@ -335,21 +335,20 @@ async fn calls_sent_with_one_identifier_are_recovered_apart() {
 }
 
 /// Runs a prompt that is out of tool rounds after `call_1`, and whose model
-/// then asks for `call_2` instead of answering. Returns the session and its
-/// log.
+/// then asks for `call_2` instead of answering, each after 30 seconds. Returns
+/// the session and its log.
 async fn log_of_a_missed_wrap_up() -> (SessionId, Vec<SessionLogEntry>) {
     let first = Timeline::default();
-    let (client, _) = scripted_client(vec![
-        ScriptedCall::response(tool_call_response("effect", "call_1", json!({}))),
-        ScriptedCall::response(tool_call_response("effect", "call_2", json!({}))),
-    ]);
+    let (client, _) = client_from(
+        ScriptedProvider::new(vec![
+            ScriptedCall::response(tool_call_response("effect", "call_1", json!({}))),
+            ScriptedCall::response(tool_call_response("effect", "call_2", json!({}))),
+        ])
+        .delayed(Duration::from_secs(30)),
+    );
     let mut agent = CodingAgent::builder(client, environment())
         .model("test/model")
-        .options(
-            CodingAgentOptions::default()
-                .with_max_tool_rounds(1)
-                .with_wall_clock_timeout(Duration::from_secs(600)),
-        )
+        .options(CodingAgentOptions::default().with_max_tool_rounds(1))
         .tools([first.effect_tool()])
         .session_log(Arc::new(first.clone()))
         .build()
@@ -382,7 +381,7 @@ fn wrap_up_requests(record: &SessionRecord) -> usize {
 
 /// Stops a process at every point after its prompt reached a limit. The
 /// successor configures no limit of its own.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_takeover_after_a_limit_asks_only_for_the_wrap_up() {
     let (session_id, whole) = log_of_a_missed_wrap_up().await;
     let limit = PromptLimit::ToolRounds { max: 1 };
@@ -396,13 +395,7 @@ async fn a_takeover_after_a_limit_asks_only_for_the_wrap_up() {
             continue;
         };
         wrapping_up += 1;
-        assert_eq!(wrap_up.limit, limit);
-        assert!(wrap_up.deadline.is_some_and(|deadline| {
-            let left = deadline
-                .duration_since(SystemTime::now())
-                .expect("the deadline is ahead");
-            (Duration::from_secs(630)..=Duration::from_secs(660)).contains(&left)
-        }));
+        assert_eq!(wrap_up, limit);
 
         let second = Timeline::default();
         let (client, provider) = scripted_client(vec![
@@ -467,29 +460,69 @@ async fn a_takeover_after_a_limit_asks_only_for_the_wrap_up() {
     assert_eq!(wrapping_up, 3);
 }
 
-/// The clock is paused, so the time the wrap-up takes is the time it is
-/// allowed.
+/// The clock is paused, so the time a prompt takes is the time it is allowed.
+/// A time limit is 100 seconds here, and 60 more for the wrap-up.
 #[tokio::test(start_paused = true)]
-async fn a_takeover_keeps_the_deadline_of_the_wrap_up() {
+async fn a_takeover_has_the_time_the_prompt_had_left() {
     let (session_id, whole) = log_of_a_missed_wrap_up().await;
-    let now = SystemTime::now();
-    for (deadline, allowed) in [
-        (now - Duration::from_secs(5), 0..=0),
-        (now + Duration::from_secs(20), 15..=20),
-    ] {
-        let mut record = SessionRecord::from_log(&session_id, whole.clone())
-            .expect("the log opened the session");
-        record
-            .wrap_up
-            .as_mut()
-            .expect("the prompt owes its wrap-up")
-            .deadline = Some(deadline);
+    let round_ended = whole
+        .iter()
+        .position(|entry| {
+            matches!(&entry.commit, SessionCommit::Messages { messages, .. }
+                if matches!(messages.as_slice(), [StoredMessage::ToolResults { .. }]))
+        })
+        .expect("the round was logged");
+    let after_a_round = SessionRecord::from_log(&session_id, whole[..=round_ended].to_vec())
+        .expect("the log opened the session");
+    let wrapping_up =
+        SessionRecord::from_log(&session_id, whole).expect("the log opened the session");
+    assert_eq!(after_a_round.time_used_ms, Some(30_000));
+    assert_eq!(after_a_round.wrap_up, None);
+    assert_eq!(wrapping_up.time_used_ms, Some(60_000));
+    assert!(wrapping_up.wrap_up.is_some());
+    let mut out_of_time = wrapping_up.clone();
+    out_of_time.time_used_ms = Some(160_000);
+
+    // One request of 45 seconds fits in the 70 that are left. The second is cut
+    // short, and the third is the wrap-up.
+    let (client, _) = client_from(
+        ScriptedProvider::new(vec![
+            ScriptedCall::response(tool_call_response("effect", "call_3", json!({}))),
+            ScriptedCall::response(text_response("wrapped up")),
+        ])
+        .delayed(Duration::from_secs(45)),
+    );
+    let mut successor = CodingAgent::resume(
+        client,
+        environment(),
+        after_a_round.clone(),
+        ResumeMode::RecordedModel,
+    )
+    .options(CodingAgentOptions::default().with_wall_clock_timeout(Duration::from_secs(100)))
+    .build()
+    .await
+    .expect("the record resumes");
+    let started = Instant::now();
+    let report = successor.continue_prompt().await;
+    assert_eq!(report.limit, Some(PromptLimit::WallClock));
+    assert_eq!(started.elapsed().as_secs(), 115);
+    successor
+        .shutdown(ShutdownReason::Completed)
+        .await
+        .expect("the successor shuts down");
+
+    for (record, allowed) in [(after_a_round, 130), (wrapping_up, 100), (out_of_time, 0)] {
+        // The time between the processes.
+        sleep(Duration::from_secs(1_000)).await;
         let (client, _) = client_from(
-            ScriptedProvider::new(vec![ScriptedCall::response(text_response("too late"))])
-                .delayed(Duration::from_secs(40)),
+            ScriptedProvider::new(vec![ScriptedCall::response(text_response("too late")); 2])
+                .delayed(Duration::from_secs(150)),
         );
         let mut successor =
             CodingAgent::resume(client, environment(), record, ResumeMode::RecordedModel)
+                .options(
+                    CodingAgentOptions::default().with_wall_clock_timeout(Duration::from_secs(100)),
+                )
                 .build()
                 .await
                 .expect("the record resumes");
@@ -504,13 +537,54 @@ async fn a_takeover_keeps_the_deadline_of_the_wrap_up() {
             ),
             "{report:?}"
         );
-        let took = started.elapsed().as_secs();
-        assert!(allowed.contains(&took), "the wrap-up took {took}s");
+        assert_eq!(started.elapsed().as_secs(), allowed);
+        // Time while the prompt is stopped does not count here either.
+        let used = successor.to_record().time_used_ms;
+        assert!(used.is_some_and(|used| (160_000..161_000).contains(&used)));
+        sleep(Duration::from_secs(1_000)).await;
+        assert_eq!(successor.to_record().time_used_ms, used);
         successor
             .shutdown(ShutdownReason::Completed)
             .await
             .expect("the successor shuts down");
     }
+}
+
+/// A process can stop between running out of time and asking for the wrap-up.
+#[tokio::test]
+async fn a_takeover_without_time_left_asks_for_the_wrap_up_at_once() {
+    let mut record = SessionRecord::new(SessionScope::root(SessionId::new("ses_late")));
+    record.provider = Some("test".into());
+    record.model = Some("model".into());
+    record.messages = vec![StoredMessage::User {
+        content:   "go".into(),
+        timestamp: UNIX_EPOCH,
+    }];
+    record.time_used_ms = Some(100_000);
+    let (client, provider) =
+        scripted_client(vec![ScriptedCall::response(text_response("wrapped up"))]);
+    let mut agent = CodingAgent::resume(client, environment(), record, ResumeMode::RecordedModel)
+        .options(CodingAgentOptions::default().with_wall_clock_timeout(Duration::from_secs(100)))
+        .build()
+        .await
+        .expect("the record resumes");
+
+    let report = agent.continue_prompt().await;
+
+    assert_eq!(report.limit, Some(PromptLimit::WallClock));
+    assert_eq!(
+        report.result.expect("the wrap-up answers").text.as_deref(),
+        Some("wrapped up")
+    );
+    assert_eq!(
+        provider.requests()[0].tool_choice(),
+        Some(&ToolChoice::None)
+    );
+    assert_eq!(agent.to_record().time_used_ms, None, "the answer is in");
+    agent
+        .shutdown(ShutdownReason::Completed)
+        .await
+        .expect("the agent shuts down");
 }
 
 /// The record's messages at the precision they are stored with.

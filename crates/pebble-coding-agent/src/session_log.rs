@@ -16,12 +16,12 @@ use std::time::SystemTime;
 
 use async_trait::async_trait;
 use lithos_llm::types::ToolResult;
-use pebble_agent::RoundProgress;
+use pebble_agent::{PromptLimit, RoundProgress};
 use serde::{Deserialize, Serialize};
 
 use crate::SessionId;
 use crate::event::EventSinkError;
-use crate::record::{SessionRecord, StoredMessage, WrapUp};
+use crate::record::{SessionRecord, StoredMessage};
 use crate::types::rfc3339_millis;
 
 /// A durable, append-only log of one session tree's conversations.
@@ -51,16 +51,20 @@ pub struct SessionLogEntry {
     /// The event stream of the session's tree, as
     /// [`CodingAgentEvent::stream_id`](crate::events::CodingAgentEvent::stream_id)
     /// names it.
-    pub stream_id:  String,
+    pub stream_id:    String,
     /// The session whose conversation changed: the root or a subagent.
-    pub session_id: SessionId,
+    pub session_id:   SessionId,
     /// The last event committed to the stream before this entry.
-    pub event_seq:  u64,
+    pub event_seq:    u64,
     /// When the change was committed.
     #[serde(with = "rfc3339_millis")]
-    pub timestamp:  SystemTime,
+    pub timestamp:    SystemTime,
+    /// How long the prompt under way had run by then, in milliseconds, over
+    /// every process that ran it. Absent once the prompt has its answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_used_ms: Option<u64>,
     /// What changed.
-    pub commit:     SessionCommit,
+    pub commit:       SessionCommit,
 }
 
 /// What one [`SessionLogEntry`] changed.
@@ -80,9 +84,10 @@ pub enum SessionCommit {
         /// The new last turns, oldest first. Turns that are only valid
         /// together share an entry.
         messages: Vec<StoredMessage>,
-        /// The wrap-up answer the prompt owes after these turns.
+        /// The limit the prompt reached, while it still owes its wrap-up
+        /// answer after these turns.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        wrap_up:  Option<WrapUp>,
+        wrap_up:  Option<PromptLimit>,
     },
     /// Compaction replaced the conversation.
     HistoryReplaced {
@@ -138,6 +143,7 @@ impl SessionRecord {
             Self::apply(&mut folded, entry.commit);
             if let Some(record) = &mut folded {
                 record.updated_at = entry.timestamp;
+                record.time_used_ms = entry.time_used_ms;
                 record.resume_after(entry.event_seq);
             }
         }

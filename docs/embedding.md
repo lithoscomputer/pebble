@@ -129,13 +129,19 @@ answers the calls that never started as `Cancelled`.
 If the first process stopped after the prompt was asked to wrap up, the
 record's `wrap_up` names the limit, and `continue_prompt` asks only for the
 wrap-up answer, with tool calls ruled out. A call that never started is
-answered as `Cancelled`. Under a wall-clock timeout, `wrap_up` also holds the
-time the answer is due, and the time between the two processes counts: once it
-has passed, `continue_prompt` fails with
-`Error::Interrupted(InterruptReason::WallClockTimeout)`. An application that
-wants the answer anyway sets a later `deadline` in the record before it
-resumes. A prompt that had not been asked to wrap up starts the budgets in
-`CodingAgentOptions` over.
+answered as `Cancelled`. A prompt that had not been asked to wrap up starts its
+count of model turns and tool rounds over.
+
+Time does not start over. Under a wall-clock timeout, the prompt has the time it
+had left, and so does a wrap-up. The time between the two processes does not
+count. The record's `time_used_ms` holds what counts, measured up to the last
+log entry. Entries are written when a turn is committed and when a tool call
+starts or completes, so what is missing is the wait that was cut short, such as
+one model response with its retries, or one tool call. The next process gets
+that time again. An application that wants to count it adds it to `time_used_ms`
+before it resumes. When the time for the wrap-up is used up too,
+`continue_prompt` fails with
+`Error::Interrupted(InterruptReason::WallClockTimeout)`.
 
 Three things stay with the application. It makes sure that the first process
 has stopped before another takes over, because nothing in Pebble keeps two from
@@ -372,8 +378,9 @@ names the limit: `Error::ToolRoundsExhausted`,
 `Error::Interrupted(InterruptReason::TurnLimit)`, or
 `Error::Interrupted(InterruptReason::WallClockTimeout)`, which is also how a
 wrap-up that takes too long ends. The agent stays open either way. If the
-wrap-up request itself failed, `continue_prompt` asks for the answer again, by
-the same deadline and still without tools.
+wrap-up request itself failed, `continue_prompt` asks for the answer again, in
+the time that was left and still without tools. For any prompt it continues, the
+time while the prompt was stopped does not count.
 
 A subagent works under the same budgets. When one stops at a limit, its parent is
 told that it did not succeed, which limit it reached, and what it answered.
@@ -767,8 +774,9 @@ rather than read back as nothing used, and no ancestry is inferred from it.
 Warm exports preserve the same scope. The optional `round_progress` appears only
 in a record that stops in the middle of a tool round. A build from before it
 ignores the member and cannot continue such a record. The optional `wrap_up`
-appears only when the last prompt still owes its wrap-up answer. A build from
-before it ignores the member and continues the prompt with tools.
+appears only when the last prompt still owes its wrap-up answer, and
+`time_used_ms` only when the last prompt is unfinished. A build from before them
+ignores both, and continues the prompt with tools and its full time.
 
 `pebble_coding_agent::state::SessionLogEntry` is public API as well, and
 evolves the way events do.

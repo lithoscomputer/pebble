@@ -2,7 +2,7 @@
 
 use std::result::Result as StdResult;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
 use lithos_llm::middleware::CallContext;
@@ -12,7 +12,7 @@ use lithos_llm::types::{
 };
 use pebble_agent as agent;
 use serde_json::Value;
-use tokio::time::Instant as Deadline;
+use tokio::time::Instant as ClockInstant;
 use tokio_util::sync::CancellationToken;
 
 use super::control::{actor_from_attribution, input_message, input_source_from_attribution};
@@ -34,7 +34,6 @@ use crate::history::History;
 use crate::loop_detection::detect_loop;
 use crate::policy::{CompactionPolicy, ContextPolicy, ContextPreparation};
 use crate::profile::ModelFacts;
-use crate::record::WrapUp;
 use crate::session_log::SessionCommit;
 use crate::skills::{ExpandedInput, SkillExpansion, expand_skill};
 use crate::subagent::SubagentSupervisor;
@@ -91,6 +90,7 @@ pub(super) struct CodingAgentBridge {
     context_policy:    Option<Arc<dyn ContextPolicy>>,
     compaction_policy: Option<Arc<dyn CompactionPolicy>>,
     subagents:         Option<SubagentSupervisor>,
+    control:           agent::AgentControlHandle,
 }
 
 /// The conversation and what one prompt accumulates around it.
@@ -131,8 +131,10 @@ pub(super) struct ConversationState {
     output_limit_continuations: u32,
     /// The limit this prompt reached, once it is wrapping up.
     pub(super) limit: Option<agent::PromptLimit>,
-    /// When this prompt has to be over, its wrap-up included.
-    pub(super) deadline: Option<Deadline>,
+    /// How long this prompt ran before `running_since`.
+    time_used: Duration,
+    /// When this process started to run the prompt, while it does.
+    running_since: Option<ClockInstant>,
 }
 
 impl ConversationState {
@@ -164,17 +166,22 @@ impl ConversationState {
             boundary_error: None,
             output_limit_continuations: 0,
             limit: None,
-            deadline: None,
+            time_used: Duration::ZERO,
+            running_since: None,
         }
     }
 
     /// Resets prompt-local bookkeeping while retaining history and its
-    /// projection. `limit` is the one the prompt has already reached.
-    pub(super) fn begin_prompt(
-        &mut self,
-        limit: Option<agent::PromptLimit>,
-        deadline: Option<Deadline>,
-    ) {
+    /// projection. A prompt that continues keeps the limit it reached and the
+    /// time it has used.
+    pub(super) fn begin_prompt(&mut self, continues: bool) {
+        self.limit = self.limit.filter(|_| continues && !self.is_answered());
+        self.time_used = if continues && !self.is_answered() {
+            self.time_used()
+        } else {
+            Duration::ZERO
+        };
+        self.running_since = Some(ClockInstant::now());
         self.totals = PromptTotals::default();
         self.compaction_failed = false;
         self.pending_task_reminder = None;
@@ -183,8 +190,6 @@ impl ConversationState {
         self.tool_start = None;
         self.boundary_error = None;
         self.output_limit_continuations = 0;
-        self.limit = limit;
-        self.deadline = deadline;
     }
 
     fn begin_inference(&mut self, local: ContextWindowSnapshot) {
@@ -207,6 +212,8 @@ impl ConversationState {
     }
 
     pub(super) fn finish_prompt_timing(&mut self) {
+        self.time_used = self.time_used();
+        self.running_since = None;
         self.finish_inference();
         self.finish_tool_timing();
     }
@@ -336,19 +343,31 @@ impl ConversationState {
         });
     }
 
-    /// The wrap-up answer the prompt was asked for and has not given.
-    pub(super) fn wrap_up(&self) -> Option<WrapUp> {
-        let answered = self.round_progress.is_none()
-            && matches!(self.history.turns().last(), Some(Message::Assistant { .. }));
-        let limit = self.limit.filter(|_| !answered)?;
-        let deadline = self.deadline.and_then(|deadline| {
-            let now = (Deadline::now(), SystemTime::now());
-            match deadline.checked_duration_since(now.0) {
-                Some(left) => now.1.checked_add(left),
-                None => now.1.checked_sub(now.0.duration_since(deadline)),
-            }
-        });
-        Some(WrapUp { limit, deadline })
+    /// Whether the conversation ends with the model's answer, which leaves
+    /// nothing of the last prompt to continue.
+    fn is_answered(&self) -> bool {
+        self.round_progress.is_none()
+            && matches!(
+                self.history.turns().last(),
+                None | Some(Message::Assistant { .. })
+            )
+    }
+
+    /// The limit the prompt reached, while it still owes its wrap-up answer.
+    pub(super) fn wrap_up(&self) -> Option<agent::PromptLimit> {
+        self.limit.filter(|_| !self.is_answered())
+    }
+
+    /// How long the prompt has run, over every process that ran it.
+    pub(super) fn time_used(&self) -> Duration {
+        let running = self.running_since.map(|since| since.elapsed());
+        self.time_used.saturating_add(running.unwrap_or_default())
+    }
+
+    /// [`time_used`](Self::time_used) in the stored form.
+    pub(super) fn time_used_ms(&self) -> Option<u64> {
+        (!self.is_answered())
+            .then(|| u64::try_from(self.time_used().as_millis()).unwrap_or(u64::MAX))
     }
 
     pub(super) fn replace_history(&mut self, history: History) {
@@ -364,20 +383,13 @@ impl ConversationState {
         &mut self,
         history: History,
         round_progress: Option<agent::RoundProgress>,
-        wrap_up: Option<WrapUp>,
+        wrap_up: Option<agent::PromptLimit>,
+        time_used_ms: Option<u64>,
     ) {
         self.history = history;
         self.round_progress = round_progress;
-        self.limit = wrap_up.map(|wrap_up| wrap_up.limit);
-        self.deadline = wrap_up
-            .and_then(|wrap_up| wrap_up.deadline)
-            .and_then(|deadline| {
-                // One that has passed leaves no time.
-                let left = deadline
-                    .duration_since(SystemTime::now())
-                    .unwrap_or_default();
-                Deadline::now().checked_add(left)
-            });
+        self.limit = wrap_up;
+        self.time_used = Duration::from_millis(time_used_ms.unwrap_or_default());
         self.dirty_from = Some(0);
     }
 
@@ -400,7 +412,8 @@ impl ConversationState {
     }
 
     fn log(&self, commit: impl FnOnce() -> SessionCommit) {
-        self.emitter.commit(&self.session_id, commit);
+        self.emitter
+            .commit(&self.session_id, self.time_used_ms(), commit);
     }
 
     fn acknowledge_projection(&mut self, messages: &[LlmMessage]) {
@@ -446,6 +459,7 @@ impl CodingAgentBridge {
             context_policy: runtime.context_policy.clone(),
             compaction_policy: runtime.compaction_policy.clone(),
             subagents: runtime.subagents.clone(),
+            control: runtime.agent_control.clone(),
         }
     }
 
@@ -764,6 +778,20 @@ impl CodingAgentBridge {
 impl agent::EventProjection for CodingAgentBridge {
     fn project(&self, event: &agent::AgentEvent) {
         match event {
+            // A prompt can continue with no time left. The timer may then have
+            // fired before there was a prompt for it to end.
+            agent::AgentEvent::PromptStarted => {
+                let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                let time_used = state.time_used();
+                drop(state);
+                if self
+                    .config
+                    .wall_clock_timeout
+                    .is_some_and(|timeout| time_used >= timeout)
+                {
+                    self.control.wrap_up(agent::PromptLimit::WallClock);
+                }
+            }
             agent::AgentEvent::ModelRequestStarted { request, .. } => {
                 let local = self.measure_request(request);
                 let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);

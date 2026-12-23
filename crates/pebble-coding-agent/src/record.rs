@@ -89,29 +89,22 @@ pub struct SessionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round_progress: Option<RoundProgress>,
 
-    /// The wrap-up answer the last prompt was asked for and did not give.
+    /// The limit the last prompt reached, while it still owes its wrap-up
+    /// answer.
     ///
-    /// Absent unless the prompt stopped after it reached a limit. Continuing it
-    /// asks for that answer only.
+    /// Continuing the prompt then asks for that answer only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wrap_up: Option<WrapUp>,
-}
+    pub wrap_up: Option<PromptLimit>,
 
-/// A wrap-up answer a prompt still owes, after it reached a limit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[non_exhaustive]
-pub struct WrapUp {
-    /// The limit the prompt reached.
-    pub limit:    PromptLimit,
-    /// When the answer has to be in, for a prompt with a wall-clock timeout.
+    /// How long the last prompt has run, in milliseconds, while it is
+    /// unfinished.
     ///
-    /// Time that passes while no process runs the prompt counts.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "rfc3339_millis::option"
-    )]
-    pub deadline: Option<SystemTime>,
+    /// Continuing the prompt counts this toward its wall-clock timeout. Time
+    /// while no process ran the prompt is not in it. In a record rebuilt from a
+    /// [`SessionLog`](crate::state::SessionLog), neither is the time after the
+    /// last entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_used_ms: Option<u64>,
 }
 
 impl SessionRecord {
@@ -130,6 +123,7 @@ impl SessionRecord {
             messages: Vec::new(),
             round_progress: None,
             wrap_up: None,
+            time_used_ms: None,
         }
     }
 

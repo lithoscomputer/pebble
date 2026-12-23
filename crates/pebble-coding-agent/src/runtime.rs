@@ -336,6 +336,7 @@ impl CodingRuntime {
             History::from_stored_messages(&record.messages),
             record.round_progress,
             record.wrap_up,
+            record.time_used_ms,
         );
         Ok(session)
     }
@@ -451,15 +452,19 @@ impl CodingRuntime {
             .round_progress
             .clone_from(&conversation.round_progress);
         record.wrap_up = conversation.wrap_up();
+        record.time_used_ms = conversation.time_used_ms();
         drop(conversation);
         record
     }
 
     /// Opens this session in the log with the record it starts from.
     fn log_opened(&self) {
+        let time_used_ms = self.conversation().time_used_ms();
         self.emitter
-            .commit(self.session_scope.session_id(), || SessionCommit::Opened {
-                record: Box::new(self.to_record()),
+            .commit(self.session_scope.session_id(), time_used_ms, || {
+                SessionCommit::Opened {
+                    record: Box::new(self.to_record()),
+                }
             });
     }
 
@@ -1147,7 +1152,7 @@ impl CodingRuntime {
     /// the tool calls that already have their results are not run again.
     ///
     /// A prompt that reached a limit and has not given its wrap-up answer is
-    /// asked only for that, by the deadline it already had.
+    /// asked only for that. The time the prompt has used still counts.
     ///
     /// # Errors
     ///
@@ -1170,22 +1175,10 @@ impl CodingRuntime {
         start: PromptStart,
         cancel: Option<&CancellationToken>,
     ) -> Result<Option<String>> {
-        let (limit, deadline) = {
+        let (limit, time_used) = {
             let mut conversation = self.conversation();
-            let limit = match &start {
-                PromptStart::Input(_) => None,
-                PromptStart::Continue => conversation.wrap_up().map(|wrap_up| wrap_up.limit),
-            };
-            let deadline = if limit.is_some() {
-                conversation.deadline
-            } else {
-                self.config.wall_clock_timeout.and_then(|timeout| {
-                    // A deadline too far away to represent never comes.
-                    Instant::now().checked_add(timeout.saturating_add(WRAP_UP_GRACE))
-                })
-            };
-            conversation.begin_prompt(limit, deadline);
-            (limit, deadline)
+            conversation.begin_prompt(matches!(start, PromptStart::Continue));
+            (conversation.limit, conversation.time_used())
         };
         if self.state.current() == CodingAgentState::Closed {
             return Err(Error::SessionClosed);
@@ -1200,7 +1193,7 @@ impl CodingRuntime {
         let event_failure = self.emitter.failure_token();
         let event_link = link_cancellation(&event_failure, &prompt_cancel);
 
-        let timer = self.start_wall_clock_timer(&prompt_cancel, deadline, limit.is_some());
+        let timer = self.start_wall_clock_timer(&prompt_cancel, time_used, limit.is_some());
         let result = match start {
             PromptStart::Input(input) => {
                 self.process_input(input, SkillExpansion::Apply, &prompt_cancel)
@@ -1283,7 +1276,7 @@ impl CodingRuntime {
     /// Starts the task that ends a prompt which has taken too long.
     ///
     /// When the time is up the timer asks the loop to wrap up, and gives the
-    /// wrap-up answer until `deadline`, [`WRAP_UP_GRACE`] later, to arrive.
+    /// wrap-up answer [`WRAP_UP_GRACE`] to arrive.
     /// Then it cancels the prompt rather than dropping it, so the loop unwinds
     /// through its own checkpoints. Either way every tool call still has
     /// its result recorded: a running call is cancelled and keeps its own
@@ -1291,16 +1284,20 @@ impl CodingRuntime {
     /// running. The session stays open, and the next prompt gets a fresh
     /// budget.
     ///
-    /// A prompt that is already `wrapping_up` has only until the deadline,
-    /// whatever timeout this process configures.
+    /// `time_used` is what the prompt used before now. One that is already
+    /// `wrapping_up` has what is left of both.
     fn start_wall_clock_timer(
         &self,
         prompt_cancel: &CancellationToken,
-        deadline: Option<Instant>,
+        time_used: Duration,
         wrapping_up: bool,
     ) -> Option<WallClockTimer> {
-        let deadline = deadline?;
-        let timeout = self.config.wall_clock_timeout.unwrap_or_default();
+        let timeout = self.config.wall_clock_timeout?;
+        let time_left = timeout
+            .saturating_add(WRAP_UP_GRACE)
+            .saturating_sub(time_used);
+        // A deadline too far away to represent never comes.
+        let deadline = Instant::now().checked_add(time_left)?;
         let stop = CancellationToken::new();
         let cancel = prompt_cancel.clone();
         let reason = self.interrupt_reason_handle();
@@ -1309,13 +1306,12 @@ impl CodingRuntime {
         let task = tokio::spawn(async move {
             let expire = async {
                 if !wrapping_up {
-                    sleep(timeout).await;
+                    sleep(timeout.saturating_sub(time_used)).await;
+                    // A prompt that has not reached its loop wraps up when it
+                    // does.
+                    control.wrap_up(PromptLimit::WallClock);
                 }
-                // A prompt that has not reached its loop has nothing to wrap
-                // up, so it ends at once.
-                if wrapping_up || control.wrap_up(PromptLimit::WallClock) {
-                    sleep_until(deadline).await;
-                }
+                sleep_until(deadline).await;
             };
             tokio::select! {
                 () = watched.cancelled() => {}
@@ -1581,21 +1577,23 @@ impl StateMachine {
 
 /// Closes a session when an operation is abandoned before its cleanup boundary.
 struct OperationGuard {
-    state:     StateMachine,
-    control:   AgentControlHandle,
-    cancel:    CancellationToken,
-    subagents: Option<SubagentSupervisor>,
-    finished:  bool,
+    conversation: Arc<Mutex<ConversationState>>,
+    state:        StateMachine,
+    control:      AgentControlHandle,
+    cancel:       CancellationToken,
+    subagents:    Option<SubagentSupervisor>,
+    finished:     bool,
 }
 
 impl OperationGuard {
     fn new(runtime: &CodingRuntime) -> Self {
         Self {
-            state:     runtime.state.clone(),
-            control:   runtime.agent_control.clone(),
-            cancel:    runtime.cancel_token.clone(),
-            subagents: runtime.subagents.clone(),
-            finished:  false,
+            conversation: Arc::clone(&runtime.conversation),
+            state:        runtime.state.clone(),
+            control:      runtime.agent_control.clone(),
+            cancel:       runtime.cancel_token.clone(),
+            subagents:    runtime.subagents.clone(),
+            finished:     false,
         }
     }
 }
@@ -1603,6 +1601,10 @@ impl OperationGuard {
 impl Drop for OperationGuard {
     fn drop(&mut self) {
         if !self.finished {
+            self.conversation
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .finish_prompt_timing();
             self.cancel.cancel();
             if let Some(supervisor) = &self.subagents {
                 supervisor.cancel_all();

@@ -15,6 +15,6 @@
 pub use pebble_agent::RoundProgress;
 
 pub use crate::history::History;
-pub use crate::record::{SESSION_RECORD_FORMAT_VERSION, SessionRecord, StoredMessage, WrapUp};
+pub use crate::record::{SESSION_RECORD_FORMAT_VERSION, SessionRecord, StoredMessage};
 pub use crate::session_log::{SessionCommit, SessionLog, SessionLogEntry};
 pub use crate::types::{InputContent, Message};
