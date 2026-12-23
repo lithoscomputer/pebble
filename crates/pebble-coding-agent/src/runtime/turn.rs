@@ -150,8 +150,8 @@ impl ConversationState {
     }
 
     /// Resets prompt-local bookkeeping while retaining history and its
-    /// projection.
-    pub(super) fn begin_prompt(&mut self) {
+    /// projection. `wrap_up` is the limit the prompt has already reached.
+    pub(super) fn begin_prompt(&mut self, wrap_up: Option<agent::PromptLimit>) {
         self.totals = PromptTotals::default();
         self.files.reset();
         self.compaction_failed = false;
@@ -161,7 +161,7 @@ impl ConversationState {
         self.tool_start = None;
         self.boundary_error = None;
         self.output_limit_continuations = 0;
-        self.limit = None;
+        self.limit = wrap_up;
     }
 
     fn begin_inference(&mut self, local: ContextWindowSnapshot) {
@@ -214,8 +214,7 @@ impl ConversationState {
     }
 
     fn continue_after_output_limit(&mut self) -> bool {
-        if self.limit.is_some() || self.output_limit_continuations >= MAX_OUTPUT_LIMIT_CONTINUATIONS
-        {
+        if self.output_limit_continuations >= MAX_OUTPUT_LIMIT_CONTINUATIONS {
             return false;
         }
         self.output_limit_continuations += 1;
@@ -358,14 +357,20 @@ impl CodingAgentBridge {
     /// The answer as far as it got is already committed, so the request is one
     /// more user turn on top of it. Every cut is reported as a warning; only
     /// the first [`MAX_OUTPUT_LIMIT_CONTINUATIONS`] in a prompt earn a
-    /// continuation, and after that the answer stands as it is. So does a
-    /// wrap-up answer, which nothing may follow.
+    /// continuation, and after that the answer stands as it is.
     fn continue_after_output_limit(&self) -> Option<agent::UserMessage> {
         let continued = self
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .continue_after_output_limit();
+        self.report_output_limit(continued);
+        continued.then(|| agent::UserMessage::text(OUTPUT_LIMIT_CONTINUATION))
+    }
+
+    /// Warns that the output limit cut an answer short, and whether the model
+    /// is asked to continue it.
+    fn report_output_limit(&self, continued: bool) {
         self.emit(CodingEvent::Warning {
             kind:    OUTPUT_LIMIT_WARNING.to_owned(),
             message: if continued {
@@ -378,7 +383,6 @@ impl CodingAgentBridge {
                 "continued": continued,
             }),
         });
-        continued.then(|| agent::UserMessage::text(OUTPUT_LIMIT_CONTINUATION))
     }
 
     /// The token that ends the prompt in progress.
@@ -810,7 +814,7 @@ impl agent::AgentLifecycle for CodingAgentBridge {
     ) -> StdResult<agent::ConversationUpdate, agent::LifecycleError> {
         // No `after_answer` stage follows a wrap-up, so its cut is reported here.
         if self.limit().is_some() && response.finish_reason == FinishReason::Length {
-            let _ = self.continue_after_output_limit();
+            self.report_output_limit(false);
         }
         // Do not run tools until the response that requested them is durable.
         self.flush_events().await?;

@@ -115,6 +115,15 @@ impl Control {
         state.limit
     }
 
+    /// Whether the prompt has reached a limit.
+    pub(crate) fn has_reached_limit(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .limit
+            .is_some()
+    }
+
     /// Whether an answer given now is the prompt's last: it reached a limit and
     /// no steering waits for a reply.
     pub(crate) fn ends_at_answer(&self) -> bool {
@@ -126,7 +135,7 @@ impl Control {
     pub(crate) async fn limit_reached(&self) {
         loop {
             let notified = self.resume.notified();
-            if self.reach_limit(None).is_some() {
+            if self.has_reached_limit() {
                 return;
             }
             notified.await;

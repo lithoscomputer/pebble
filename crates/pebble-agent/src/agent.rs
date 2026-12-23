@@ -736,9 +736,7 @@ impl Agent {
             finished: false,
         };
         self.emit(AgentEvent::PromptStarted);
-        let result = self
-            .process_prompt(message, &prompt_cancel, wrap_up.is_some())
-            .await;
+        let result = self.process_prompt(message, &prompt_cancel, wrap_up).await;
         match &result {
             Ok(outcome) => self.emit(AgentEvent::PromptCompleted {
                 response: outcome.response.clone(),
@@ -763,13 +761,13 @@ impl Agent {
     }
 
     /// Runs the loop from `first_message`, or from the conversation as it
-    /// stands when there is none to commit first. `wrapping_up` says the next
-    /// request is the wrap-up and the conversation already asks for it.
+    /// stands when there is none to commit first. With `wrap_up`, the prompt
+    /// reached that limit and the conversation already asks for the wrap-up.
     async fn process_prompt(
         &mut self,
         first_message: Option<UserMessage>,
         prompt_cancel: &CancellationToken,
-        mut wrapping_up: bool,
+        mut wrap_up: Option<PromptLimit>,
     ) -> Result<PromptOutcome> {
         let mut next_message = first_message;
         let mut turn_count = 0;
@@ -801,9 +799,9 @@ impl Agent {
                 // either shows here or cancels this round.
                 let reached = self.limit_after(turn_count, tool_round_count);
                 if let Some(limit) = self.control.reach_limit(reached)
-                    && !wrapping_up
+                    && wrap_up.is_none()
                 {
-                    wrapping_up = true;
+                    wrap_up = Some(limit);
                     self.emit(AgentEvent::LimitReached { limit });
                     self.commit_user_message(UserMessage::text(limit.wrap_up_message()));
                 }
@@ -865,7 +863,7 @@ impl Agent {
                 let request = self.build_request_with_messages(
                     &tools,
                     prepared.as_deref().unwrap_or(&self.messages),
-                    wrapping_up,
+                    wrap_up.is_some(),
                 )?;
                 self.emit(AgentEvent::TurnStarted { turn: turn_count });
                 self.emit(AgentEvent::ModelRequestStarted {
@@ -925,7 +923,7 @@ impl Agent {
                     }
                     // Nothing follows a wrap-up answer. An answer that was in
                     // before the time ran out needs no wrap-up after it.
-                    if wrapping_up || self.control.ends_at_answer() {
+                    if wrap_up.is_some() || self.control.ends_at_answer() {
                         break response;
                     }
                     if round_cancel.is_cancelled() || self.control.is_paused() {
@@ -975,7 +973,7 @@ impl Agent {
                         if prompt_cancel.is_cancelled() {
                             return Err(AgentError::Aborted);
                         }
-                        if self.control.reach_limit(None).is_some() {
+                        if self.control.has_reached_limit() {
                             // A message the stage handed over before the time
                             // ran out is input the wrap-up still answers.
                             if let AfterAnswerAction::ContinueWith(message) = boundary_action {
@@ -1006,7 +1004,7 @@ impl Agent {
                 // that asks for tools is committed, like any other turn, but
                 // its calls are answered as `Cancelled` without running, so
                 // the history the prompt leaves behind stays paired.
-                if wrapping_up && let Some(limit) = self.control.reach_limit(None) {
+                if let Some(limit) = wrap_up {
                     let results = self.answer_calls_as_cancelled(turn, &calls, &tools).await;
                     self.commit_tool_results(&calls, &results, true);
                     if prompt_cancel.is_cancelled() {
@@ -1035,8 +1033,7 @@ impl Agent {
                 }
             };
 
-            let limit = self.control.reach_limit(None);
-            if limit.is_none()
+            if !self.control.has_reached_limit()
                 && let Some(follow_up) = self.control.pop_follow_up()
             {
                 next_message = Some(
@@ -1050,7 +1047,7 @@ impl Agent {
                 response: final_response,
                 turn_count,
                 tool_call_count,
-                limit: limit.filter(|_| wrapping_up),
+                limit: wrap_up,
             });
         }
     }
@@ -2128,33 +2125,6 @@ mod tests {
         .expect("the counting tool is valid")
     }
 
-    /// An agent under `budget` whose model asks for the counting tool
-    /// `tool_turns` times in a row and then answers `done`, plus the counter
-    /// its tool bumps and the agent's event stream.
-    fn budgeted_agent(
-        budget: Option<usize>,
-        tool_turns: usize,
-        answers_afterwards: bool,
-    ) -> (Agent, Arc<AtomicUsize>, broadcast::Receiver<AgentEvent>) {
-        let mut script: Vec<Response> = (0..tool_turns)
-            .map(|index| counting_call(&format!("call_{index}")))
-            .collect();
-        if answers_afterwards {
-            script.push(text_response("done"));
-        }
-        let executions = Arc::new(AtomicUsize::new(0));
-        let agent = Agent::builder(ScriptedModel::new(script), "test/model")
-            .tools([counting_tool(Arc::clone(&executions))])
-            .config(AgentConfig {
-                max_tool_rounds: budget,
-                ..AgentConfig::default()
-            })
-            .build()
-            .expect("the agent builds");
-        let events = agent.subscribe();
-        (agent, executions, events)
-    }
-
     /// The limits `events` report, in order.
     fn limits_reached(events: &[AgentEvent]) -> Vec<PromptLimit> {
         events
@@ -2537,18 +2507,17 @@ mod tests {
 
     #[tokio::test]
     async fn without_a_budget_tool_rounds_are_unlimited() {
-        let (mut agent, executions, mut events) = budgeted_agent(None, 12, true);
+        let script = (0..12)
+            .map(|index| counting_call(&format!("call_{index}")))
+            .chain([text_response("done")]);
+        let (mut agent, _requests, executions) = recorded_agent(AgentConfig::default(), script);
 
         let outcome = agent.prompt("work").await.expect("the prompt succeeds");
 
         assert_eq!(outcome.text(), "done");
         assert_eq!(outcome.tool_call_count(), 12);
         assert_eq!(executions.load(Ordering::SeqCst), 12);
-        assert!(
-            !drained(&mut events)
-                .iter()
-                .any(|event| matches!(event, AgentEvent::LimitReached { .. }))
-        );
+        assert_eq!(outcome.limit(), None);
     }
 
     #[tokio::test]

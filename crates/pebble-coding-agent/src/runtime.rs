@@ -111,10 +111,9 @@ struct PromptTotals {
 enum PromptStart {
     /// Commit this input, then ask the model.
     Input(CodingInput),
-    /// Ask the model on the history as it stands.
-    Continue,
-    /// Ask again for the wrap-up answer the history already asks for.
-    WrapUp(PromptLimit),
+    /// Ask the model on the history as it stands. With `wrap_up`, the prompt
+    /// reached that limit and only its wrap-up answer is left to ask for.
+    Continue { wrap_up: Option<PromptLimit> },
 }
 
 /// Where an outside task names why it is about to cancel a prompt.
@@ -1129,6 +1128,9 @@ impl CodingRuntime {
     /// [`prompt_with_cancellation`](Self::prompt_with_cancellation) would;
     /// the tool calls that already have their results are not run again.
     ///
+    /// With `wrap_up`, the prompt had reached that limit when the request for
+    /// its wrap-up answer failed, and only that answer is asked for.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::Agent`] carrying
@@ -1137,23 +1139,11 @@ impl CodingRuntime {
     /// otherwise fails as `prompt_with_cancellation` does.
     pub(crate) async fn continue_prompt(
         &mut self,
+        wrap_up: Option<PromptLimit>,
         cancel: Option<&CancellationToken>,
     ) -> Result<Option<String>> {
-        self.run_prompt(PromptStart::Continue, cancel).await
-    }
-
-    /// Asks again for the wrap-up answer of a prompt that reached `limit`,
-    /// after the request for it failed on another route.
-    ///
-    /// # Errors
-    ///
-    /// As [`continue_prompt`](Self::continue_prompt).
-    pub(crate) async fn continue_wrap_up(
-        &mut self,
-        limit: PromptLimit,
-        cancel: Option<&CancellationToken>,
-    ) -> Result<Option<String>> {
-        self.run_prompt(PromptStart::WrapUp(limit), cancel).await
+        self.run_prompt(PromptStart::Continue { wrap_up }, cancel)
+            .await
     }
 
     /// Runs one prompt, from new input or from where the history stopped, with
@@ -1164,7 +1154,11 @@ impl CodingRuntime {
         start: PromptStart,
         cancel: Option<&CancellationToken>,
     ) -> Result<Option<String>> {
-        self.conversation().begin_prompt();
+        let wrap_up = match &start {
+            PromptStart::Input(_) => None,
+            PromptStart::Continue { wrap_up } => *wrap_up,
+        };
+        self.conversation().begin_prompt(wrap_up);
         if self.state.current() == CodingAgentState::Closed {
             return Err(Error::SessionClosed);
         }
@@ -1178,20 +1172,13 @@ impl CodingRuntime {
         let event_failure = self.emitter.failure_token();
         let event_link = link_cancellation(&event_failure, &prompt_cancel);
 
-        let wrap_up = match &start {
-            PromptStart::WrapUp(limit) => Some(*limit),
-            PromptStart::Input(_) | PromptStart::Continue => None,
-        };
-        self.conversation().limit = wrap_up;
         let timer = self.start_wall_clock_timer(&prompt_cancel, wrap_up.is_some());
         let result = match start {
             PromptStart::Input(input) => {
                 self.process_input(input, SkillExpansion::Apply, &prompt_cancel)
                     .await
             }
-            PromptStart::Continue | PromptStart::WrapUp(_) => {
-                self.continue_input(wrap_up, &prompt_cancel).await
-            }
+            PromptStart::Continue { wrap_up } => self.continue_input(wrap_up, &prompt_cancel).await,
         };
         self.conversation().finish_prompt_timing();
         // Said here, while the stream is open and before a session that

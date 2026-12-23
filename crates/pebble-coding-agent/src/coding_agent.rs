@@ -1975,7 +1975,7 @@ impl CodingAgent {
     }
 
     async fn continue_inner(&mut self, cancel: Option<&CancellationToken>) -> PromptReport {
-        let result = self.inner.continue_prompt(cancel).await;
+        let result = self.inner.continue_prompt(None, cancel).await;
         self.finish_prompt(result, cancel).await
     }
 
@@ -2000,16 +2000,11 @@ impl CodingAgent {
                 break;
             };
             let committed_output = totals.committed_turns > 0;
-            let limit = self.inner.last_prompt_limit();
+            // A new route starts its own budgets, but a prompt that was
+            // wrapping up only has its answer left to give.
+            let wrap_up = self.inner.last_prompt_limit();
             match self.fail_over(&route, error, committed_output).await {
-                // A new route starts its own budgets, but a prompt that was
-                // wrapping up only has its answer left to give.
-                Ok(()) => {
-                    result = match limit {
-                        Some(limit) => self.inner.continue_wrap_up(limit, cancel).await,
-                        None => self.inner.continue_prompt(cancel).await,
-                    };
-                }
+                Ok(()) => result = self.inner.continue_prompt(wrap_up, cancel).await,
                 Err(build_error) => {
                     result = Err(build_error);
                     break;

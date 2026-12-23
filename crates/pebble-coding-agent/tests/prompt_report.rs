@@ -64,6 +64,12 @@ async fn failures_preserve_observed_usage_cost_and_elapsed_work() {
                     42,
                 )),
                 second,
+                // Out of time, the prompt asks for a wrap-up. This one gives
+                // no answer, so the timeout is still a failure.
+                ScriptedCall::response(with_cost(
+                    tool_call_response("work", "wrap_up", json!({})),
+                    8,
+                )),
             ])
             .delayed(Duration::from_millis(2)),
         );

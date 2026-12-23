@@ -341,23 +341,16 @@ async fn without_a_budget_tool_rounds_are_unlimited() {
     let mut calls: Vec<ScriptedCall> = (0..8).map(|_| asks_for_a_tool()).collect();
     calls.push(answers("done"));
     let (mut agent, provider, executions) = agent_with(calls, CodingAgentOptions::default()).await;
-    let mut events = agent.subscribe();
 
     let report = agent.prompt("work").await;
 
+    assert_eq!(report.limit, None);
     assert_eq!(
         report.result.expect("the prompt succeeds").text.as_deref(),
         Some("done")
     );
     assert_eq!(provider.call_count(), 9);
     assert_eq!(executions.load(Ordering::SeqCst), 8);
-    assert_eq!(
-        count(&drained(&mut events), |event| matches!(
-            event,
-            CodingEvent::ToolRoundsExhausted { .. }
-        )),
-        0
-    );
     agent
         .shutdown(ShutdownReason::Completed)
         .await

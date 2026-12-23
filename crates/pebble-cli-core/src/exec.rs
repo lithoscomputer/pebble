@@ -12,7 +12,9 @@ use lithos_llm::middleware::RetryPolicy;
 use pebble_coding_agent::environment::LocalEnvironment;
 use pebble_coding_agent::subagents::SubagentOptions;
 use pebble_coding_agent::tools::PermissionLevel;
-use pebble_coding_agent::{CodingAgent, CodingAgentOptions, Error as AgentError, InterruptReason};
+use pebble_coding_agent::{
+    CodingAgent, CodingAgentOptions, Error as AgentError, InterruptReason, PromptLimit,
+};
 use tokio::signal::ctrl_c;
 use tokio_util::sync::CancellationToken;
 
@@ -173,7 +175,7 @@ async fn exec(args: ExecArgs, style: Style) -> Result<Ending> {
     let report = report?;
     match report.result {
         // The answer is written, but the status still says the time ran out.
-        Ok(_) if report.limit.is_some() => {
+        Ok(_) if report.limit == Some(PromptLimit::WallClock) => {
             report_interrupt(InterruptReason::WallClockTimeout);
             Ok(Ending::Interrupted)
         }

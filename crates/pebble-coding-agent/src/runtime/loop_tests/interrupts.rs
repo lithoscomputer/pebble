@@ -709,14 +709,14 @@ async fn a_prompt_that_uses_its_turn_budget_wraps_up() {
         .expect("the next prompt succeeds");
     assert_eq!(answer.as_deref(), Some("Fresh budget"));
     assert_eq!(session.last_prompt_limit(), None);
-    let cuts = settled(&mut session, &mut events)
-        .await
-        .iter()
-        .filter(
-            |event| matches!(event, CodingEvent::Warning { kind, .. } if kind == "output_limit"),
-        )
-        .count();
-    assert_eq!(cuts, 1);
+    let published = settled(&mut session, &mut events).await;
+    assert_eq!(
+        count(&published, |event| matches!(
+            event,
+            CodingEvent::Warning { kind, .. } if kind == "output_limit"
+        )),
+        1
+    );
 }
 
 #[tokio::test]
