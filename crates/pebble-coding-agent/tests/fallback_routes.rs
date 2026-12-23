@@ -10,7 +10,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use lithos_llm::types::{ErrorKind as LlmErrorKind, Message as LlmMessage, ReasoningEffort, Role};
+use lithos_llm::types::{
+    ErrorKind as LlmErrorKind, Message as LlmMessage, ReasoningEffort, Role, ToolChoice,
+};
 use pebble_coding_agent::environment::Environment;
 use pebble_coding_agent::events::{
     CodingAgentEvent, CodingAgentState, CodingEvent, FailoverContinuation, FailoverStop,
@@ -23,11 +25,12 @@ use pebble_coding_agent::test_support::{
     tool_call_response, with_cost,
 };
 use pebble_coding_agent::{
-    CodingAgent, CodingAgentOptions, Error, FallbackRoute, ResumeMode, ShutdownReason,
+    CodingAgent, CodingAgentOptions, Error, FallbackRoute, InterruptReason, PromptLimit,
+    ResumeMode, ShutdownReason,
 };
 use serde_json::json;
 use tokio::sync::broadcast;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
 
 /// The route every test starts on.
@@ -866,4 +869,83 @@ async fn a_hold_dropped_during_the_failover_releases_the_replacement() {
         .shutdown(ShutdownReason::Completed)
         .await
         .expect("the agent shuts down");
+}
+
+/// A new route starts its own budgets, but not for a prompt that had already
+/// reached one: only its wrap-up answer is left to ask for.
+#[tokio::test]
+async fn a_wrap_up_that_fails_is_asked_again_on_the_next_route() {
+    let (client, provider) = client_from(ScriptedProvider::new(vec![
+        ScriptedCall::response(tool_call_response("missing", "call", json!({}))),
+        credentials_rejected(),
+        ScriptedCall::response(text_response("wrapped up")),
+    ]));
+    let mut agent = CodingAgent::builder(client, Arc::new(MockEnvironment::linux()))
+        .model(PRIMARY)
+        .options(CodingAgentOptions::default().with_max_turns(1))
+        .fallback_routes([FallbackRoute::new(FALLBACK)])
+        .build()
+        .await
+        .expect("the coding agent builds");
+    let mut events = agent.subscribe();
+
+    let report = agent.prompt("work").await;
+
+    assert_eq!(report.limit, Some(PromptLimit::ModelTurns { max: 1 }));
+    assert_eq!(report.route, FALLBACK);
+    assert_eq!(
+        report
+            .result
+            .expect("the next route answers")
+            .text
+            .as_deref(),
+        Some("wrapped up")
+    );
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[2].tool_choice(), Some(&ToolChoice::None));
+    assert_eq!(requests[2].messages().len(), requests[1].messages().len());
+    assert_eq!(
+        count(&drained(&mut events), |event| matches!(
+            event,
+            CodingEvent::LimitReached { .. }
+        )),
+        1
+    );
+}
+
+/// The clock is paused, so the time the prompt takes is the time its limits
+/// allow: the budget and one grace period, however many routes it is asked on.
+#[tokio::test(start_paused = true)]
+async fn a_wrap_up_has_one_deadline_across_routes() {
+    let (client, _provider) = client_from(
+        ScriptedProvider::new(vec![
+            // The first request outlasts the budget and takes nothing from
+            // this script. These answer the wrap-up on each route.
+            credentials_rejected(),
+            ScriptedCall::response(text_response("too late")),
+        ])
+        .delayed(Duration::from_secs(40)),
+    );
+    let mut agent = CodingAgent::builder(client, Arc::new(MockEnvironment::linux()))
+        .model(PRIMARY)
+        .options(CodingAgentOptions::default().with_wall_clock_timeout(Duration::from_secs(10)))
+        .fallback_routes([FallbackRoute::new(FALLBACK)])
+        .build()
+        .await
+        .expect("the coding agent builds");
+    let started = Instant::now();
+
+    let report = agent.prompt("work").await;
+
+    assert_eq!(report.route, FALLBACK);
+    assert_eq!(report.limit, Some(PromptLimit::WallClock));
+    assert!(
+        matches!(
+            report.result,
+            Err(Error::Interrupted(InterruptReason::WallClockTimeout))
+        ),
+        "{report:?}"
+    );
+    assert_eq!(started.elapsed().as_secs(), 70);
 }

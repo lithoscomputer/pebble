@@ -5,7 +5,7 @@ Part one,
 [ask] gpt-5.4
  part two,
 [turn] 15 tokens, 0 tool call(s)
-[warning] output_limit: The answer stopped at the model's output limit again; leaving it as it stands
+[warning] output_limit: The answer stopped at the model's output limit; leaving it as it stands
 
 turns:  2
 tools:  0 call(s), 0 failed

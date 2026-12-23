@@ -27,7 +27,7 @@ use pebble_coding_agent::events::{
     TodoUpdatedProps, TokenCounts, ToolApprovalOutcome, ToolCategory, ToolErrorKind, ToolSource,
     ToolSummary, Usage,
 };
-use pebble_coding_agent::{Error, InterruptReason};
+use pebble_coding_agent::{Error, InterruptReason, PromptLimit};
 use serde::Serialize;
 use serde_json::json;
 
@@ -221,6 +221,12 @@ fn every_variant() -> Vec<CodingEvent> {
             details: serde_json::json!({"usage_percent": 92.5}),
         },
         CodingEvent::LoopDetected,
+        CodingEvent::LimitReached {
+            limit: PromptLimit::ToolRounds { max: 3 },
+        },
+        CodingEvent::LimitReached {
+            limit: PromptLimit::WallClock,
+        },
         CodingEvent::ToolRoundsExhausted { limit: 3 },
         CodingEvent::McpServerReady {
             server:     "github".into(),

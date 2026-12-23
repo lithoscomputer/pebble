@@ -1,16 +1,16 @@
 //! The tool-round budget, as an application configures and observes it.
 //!
 //! A round is one model turn that asks for tools plus the execution of those
-//! calls. The budget bounds rounds, not calls. When the model asks for tools
-//! once the budget is spent, the prompt ends with a failure the application
-//! can tell from every other one, the refused calls are recorded as
-//! `Cancelled` without running, and the agent stays open. A workflow engine
-//! that runs an agent as a hook reads that failure and falls back to its
-//! default decision, the way its reference implementation does.
+//! calls. The budget bounds rounds, not calls. Once it is spent the model is
+//! asked for its answer one last time, with tool calls ruled out, and the
+//! report names the limit. A model that asks for tools anyway ends the prompt
+//! with a failure the application can tell from every other one: the refused
+//! calls are recorded as `Cancelled` without running, and the agent stays open.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use lithos_llm::types::ToolChoice;
 use pebble_coding_agent::events::{CodingAgentEvent, CodingAgentState, CodingEvent};
 use pebble_coding_agent::state::Message;
 use pebble_coding_agent::test_support::{
@@ -19,7 +19,8 @@ use pebble_coding_agent::test_support::{
 };
 use pebble_coding_agent::tools::RegisteredTool;
 use pebble_coding_agent::{
-    CodingAgent, CodingAgentOptions, Error, InterruptReason, ShutdownReason,
+    CodingAgent, CodingAgentOptions, Error, InputSource, InterruptReason, PromptLimit,
+    ShutdownReason,
 };
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
@@ -96,10 +97,10 @@ fn count(published: &[CodingEvent], wanted: impl Fn(&CodingEvent) -> bool) -> us
     published.iter().filter(|event| wanted(event)).count()
 }
 
-/// Runs a prompt whose model never stops asking for tools under `limit`, and
-/// checks the shape the budget leaves behind: `limit` rounds ran, the refused
-/// turn is committed with its call answered as `Cancelled`, the event is
-/// published once, and the agent is idle.
+/// Runs a prompt whose model asks for tools even in its wrap-up under `limit`,
+/// and checks the shape the budget leaves behind: `limit` rounds ran, the
+/// refused turn is committed with its call answered as `Cancelled`, the event
+/// is published once, and the agent is idle.
 async fn assert_exhausted_after(limit: usize) {
     let (mut agent, provider, executions) = agent_with(
         vec![asks_for_a_tool()],
@@ -128,8 +129,9 @@ async fn assert_exhausted_after(limit: usize) {
     let turns = agent.history().turns().to_vec();
     assert_eq!(
         turns.len(),
-        1 + 2 * (limit + 1),
-        "the input, then a turn and its results for every round and the refused one: {turns:?}"
+        2 + 2 * (limit + 1),
+        "the input and the wrap-up turn, then a turn and its results for every round and the \
+         refused one: {turns:?}"
     );
     match turns.last() {
         Some(Message::ToolResults { results, .. }) => {
@@ -167,6 +169,59 @@ async fn assert_exhausted_after(limit: usize) {
         )),
         1,
         "the prompt still ends at its barrier: {published:?}"
+    );
+    agent
+        .shutdown(ShutdownReason::Completed)
+        .await
+        .expect("the agent shuts down");
+}
+
+#[tokio::test]
+async fn a_spent_budget_ends_with_the_wrap_up_answer() {
+    let (mut agent, provider, executions) = agent_with(
+        vec![asks_for_a_tool(), asks_for_a_tool(), answers("wrapped up")],
+        CodingAgentOptions::default().with_max_tool_rounds(2),
+    )
+    .await;
+    let mut events = agent.subscribe();
+
+    let report = agent.prompt("work").await;
+
+    assert_eq!(report.limit, Some(PromptLimit::ToolRounds { max: 2 }));
+    let output = report.result.expect("the wrap-up answers");
+    assert_eq!(output.text.as_deref(), Some("wrapped up"));
+    assert_eq!(executions.load(Ordering::SeqCst), 2);
+    let choices: Vec<_> = provider
+        .requests()
+        .iter()
+        .map(|request| request.tool_choice().cloned())
+        .collect();
+    assert_eq!(choices, [
+        Some(ToolChoice::Auto),
+        Some(ToolChoice::Auto),
+        Some(ToolChoice::None)
+    ]);
+    // The event comes before the turn that asks for the answer, and both come
+    // before the answer.
+    let published = drained(&mut events);
+    let reached = published
+        .iter()
+        .position(|event| matches!(event, CodingEvent::LimitReached { .. }))
+        .expect("the limit is published");
+    assert!(
+        matches!(
+            &published[reached + 1],
+            CodingEvent::UserInput { source: InputSource::Agent, text, .. }
+                if text.contains("limit of 2 tool rounds")
+        ),
+        "{published:?}"
+    );
+    assert_eq!(
+        count(&published, |event| matches!(
+            event,
+            CodingEvent::ToolRoundsExhausted { .. }
+        )),
+        0
     );
     agent
         .shutdown(ShutdownReason::Completed)
@@ -219,13 +274,14 @@ async fn a_round_of_several_calls_spends_one_round() {
 async fn an_answer_within_the_budget_completes_the_prompt() {
     let (mut agent, provider, executions) = agent_with(
         vec![asks_for_a_tool(), asks_for_a_tool(), answers("done")],
-        CodingAgentOptions::default().with_max_tool_rounds(2),
+        CodingAgentOptions::default().with_max_tool_rounds(3),
     )
     .await;
     let mut events = agent.subscribe();
 
     let report = agent.prompt("work").await;
 
+    assert_eq!(report.limit, None);
     let output = report.result.expect("the prompt fits its budget");
     assert_eq!(output.text.as_deref(), Some("done"));
     assert_eq!(provider.call_count(), 3);
@@ -233,7 +289,7 @@ async fn an_answer_within_the_budget_completes_the_prompt() {
     assert_eq!(
         count(&drained(&mut events), |event| matches!(
             event,
-            CodingEvent::ToolRoundsExhausted { .. }
+            CodingEvent::LimitReached { .. }
         )),
         0
     );
@@ -285,33 +341,25 @@ async fn without_a_budget_tool_rounds_are_unlimited() {
     let mut calls: Vec<ScriptedCall> = (0..8).map(|_| asks_for_a_tool()).collect();
     calls.push(answers("done"));
     let (mut agent, provider, executions) = agent_with(calls, CodingAgentOptions::default()).await;
-    let mut events = agent.subscribe();
 
     let report = agent.prompt("work").await;
 
+    assert_eq!(report.limit, None);
     assert_eq!(
         report.result.expect("the prompt succeeds").text.as_deref(),
         Some("done")
     );
     assert_eq!(provider.call_count(), 9);
     assert_eq!(executions.load(Ordering::SeqCst), 8);
-    assert_eq!(
-        count(&drained(&mut events), |event| matches!(
-            event,
-            CodingEvent::ToolRoundsExhausted { .. }
-        )),
-        0
-    );
     agent
         .shutdown(ShutdownReason::Completed)
         .await
         .expect("the agent shuts down");
 }
 
-/// The two budgets count different things and are enforced independently:
-/// `max_tool_rounds` refuses a turn that asks for tools past its limit, while
-/// `max_turns` ends the prompt before the model is asked again past its own.
-/// Whichever is reached first ends the prompt, with its own error.
+/// The two budgets count different things and are enforced independently.
+/// Whichever is reached first makes the prompt wrap up, and names the error
+/// when the model asks for tools there.
 #[tokio::test]
 async fn both_budgets_apply_and_the_tighter_one_ends_the_prompt() {
     // Two rounds fit the round budget; the turn budget stops the third ask.
@@ -332,8 +380,8 @@ async fn both_budgets_apply_and_the_tighter_one_ends_the_prompt() {
     );
     assert_eq!(
         provider.call_count(),
-        2,
-        "two turns ran, the third was never asked"
+        3,
+        "two turns ran, and the wrap-up was refused"
     );
     assert_eq!(executions.load(Ordering::SeqCst), 2);
     assert_eq!(agent.state(), CodingAgentState::Idle);
