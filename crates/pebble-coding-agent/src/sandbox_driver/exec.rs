@@ -420,22 +420,40 @@ mod tests {
     #[tokio::test]
     async fn a_command_that_ignores_term_is_killed_after_the_grace_period() {
         let fixture = HostFixture::new().await;
-        let started = Instant::now();
-        let result = fixture
+        let stop_grace = Duration::from_millis(300);
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+        let stopped_at = Arc::new(Mutex::new(None));
+        let sink_stopped_at = Arc::clone(&stopped_at);
+        // The command prints once its trap is set. Stopping it any earlier,
+        // such as from a timeout, races the shell's startup, and a TERM that
+        // wins ends the command at once.
+        let sink: OutputSink = Arc::new(move |_, _| {
+            sink_stopped_at
+                .lock()
+                .unwrap()
+                .get_or_insert_with(Instant::now);
+            cancel.cancel();
+            Box::pin(async { Ok(()) })
+        });
+        let streaming = fixture
             .exec()
-            .with_stop_grace(Duration::from_millis(300))
-            .run(
-                "trap '' TERM; sleep 10",
-                Some(Duration::from_millis(100)),
-                None,
-                None,
-                None,
+            .with_stop_grace(stop_grace)
+            .run_streaming(
+                ExecSpec::bash("trap '' TERM; echo ready; sleep 10")
+                    .timeout(Duration::from_secs(30)),
+                ExecControls {
+                    term: Some(token),
+                    sink: Some(sink),
+                    ..ExecControls::default()
+                },
             )
             .await
             .unwrap();
-        assert_eq!(result.termination, Termination::TimedOut);
-        let elapsed = started.elapsed();
-        assert!(elapsed >= Duration::from_millis(400), "{elapsed:?}");
+        // `Cancelled` would mean the command ended without the KILL.
+        assert_eq!(streaming.result.termination, Termination::Killed);
+        let elapsed = stopped_at.lock().unwrap().unwrap().elapsed();
+        assert!(elapsed >= stop_grace, "{elapsed:?}");
         assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
     }
 
