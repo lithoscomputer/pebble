@@ -9,7 +9,9 @@ use lithos_llm::Client;
 use lithos_llm::types::{ContentPart, ToolCall, ToolResult};
 use pebble_agent::{AgentError, SessionId, SessionScope, ToolScheduling};
 use pebble_coding_agent::environment::Environment;
-use pebble_coding_agent::events::{EventSinkError, Usage};
+use pebble_coding_agent::events::{
+    CodingAgentEvent, CodingEvent, EventSink, EventSinkError, Usage,
+};
 use pebble_coding_agent::state::{
     InputContent, SessionCommit, SessionLog, SessionLogEntry, SessionRecord, StoredMessage,
 };
@@ -20,6 +22,7 @@ use pebble_coding_agent::test_support::{
 use pebble_coding_agent::tools::RegisteredTool;
 use pebble_coding_agent::{CodingAgent, CompactionOptions, Error, ResumeMode, ShutdownReason};
 use serde_json::json;
+use tokio::sync::Notify;
 
 fn environment() -> Arc<dyn Environment> {
     Arc::new(MockEnvironment::linux())
@@ -32,9 +35,13 @@ enum Happened {
     Logged(String),
     /// The named call took effect.
     Effect(String),
+    /// The event sink took the named call's start.
+    StartPublished(String),
+    /// The event sink took the named call's completion.
+    EndPublished(String),
 }
 
-/// A log and the tool effects around it, on one timeline.
+/// A log, an event sink and the tool effects around them, on one timeline.
 #[derive(Clone, Default)]
 struct Timeline(Arc<Mutex<Vec<Happened>>>);
 
@@ -79,6 +86,22 @@ impl SessionLog for Timeline {
     }
 }
 
+#[async_trait]
+impl EventSink for Timeline {
+    async fn record(&self, event: &CodingAgentEvent) -> Result<(), EventSinkError> {
+        match &event.event {
+            CodingEvent::ToolCallStarted { tool_call_id, .. } => {
+                self.push(Happened::StartPublished(tool_call_id.clone()));
+            }
+            CodingEvent::ToolCallCompleted { tool_call_id, .. } => {
+                self.push(Happened::EndPublished(tool_call_id.clone()));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
 fn entries(timeline: &[Happened]) -> Vec<SessionLogEntry> {
     timeline
         .iter()
@@ -86,7 +109,7 @@ fn entries(timeline: &[Happened]) -> Vec<SessionLogEntry> {
             Happened::Logged(line) => {
                 Some(serde_json::from_str(line).expect("the stored entry parses"))
             }
-            Happened::Effect(_) => None,
+            _ => None,
         })
         .collect()
 }
@@ -139,7 +162,14 @@ async fn a_takeover_at_any_point_finishes_the_prompt_and_repeats_no_effect() {
         ])),
         ScriptedCall::response(text_response("done")),
     ]);
-    let mut agent = build(client, &first).await;
+    let mut agent = CodingAgent::builder(client, environment())
+        .model("test/model")
+        .tools([first.effect_tool()])
+        .session_log(Arc::new(first.clone()))
+        .event_sink(Arc::new(first.clone()))
+        .build()
+        .await
+        .expect("the agent builds");
     let session_id = agent.session().session_id().clone();
     let before_prompt = first.all().len();
     agent
@@ -170,6 +200,7 @@ async fn a_takeover_at_any_point_finishes_the_prompt_and_repeats_no_effect() {
             CodingAgent::resume(client, environment(), record, ResumeMode::RecordedModel)
                 .tools([second.effect_tool()])
                 .session_log(Arc::new(second.clone()))
+                .event_sink(Arc::new(second.clone()))
                 .build()
                 .await
                 .expect("the record resumes");
@@ -186,6 +217,17 @@ async fn a_takeover_at_any_point_finishes_the_prompt_and_repeats_no_effect() {
         for call_id in ["call_1", "call_2"] {
             let total = effects(held, call_id) + effects(&second.all(), call_id);
             assert!(total <= 1, "{call_id} repeated when stopped at {stop}");
+            let published: Vec<_> = held.iter().cloned().chain(second.all()).collect();
+            let start = published
+                .iter()
+                .any(|happened| matches!(happened, Happened::StartPublished(id) if id == call_id));
+            let end = published
+                .iter()
+                .any(|happened| matches!(happened, Happened::EndPublished(id) if id == call_id));
+            assert!(
+                end || !start,
+                "{call_id} is still running to a view when stopped at {stop}"
+            );
             if !was_asked {
                 continue;
             }
@@ -217,9 +259,9 @@ async fn a_takeover_at_any_point_finishes_the_prompt_and_repeats_no_effect() {
             .await
             .expect("the successor shuts down");
     }
-    // Each call is lost at two stops: once its start is held, and once its
-    // effect is.
-    assert_eq!(lost, 4);
+    // Each call is lost at four stops: once its start is logged, its start is
+    // published, it takes effect, and its completion is published.
+    assert_eq!(lost, 8);
     assert_eq!(finished, 1, "only the whole log leaves nothing to continue");
 }
 
@@ -250,7 +292,9 @@ async fn new_input_after_a_takeover_closes_the_open_round_without_running_it() {
     };
     let record = SessionRecord::from_log(&SessionId::new("ses_open"), [
         open,
-        entry("ses_open", SessionCommit::Message { message: calls }),
+        entry("ses_open", SessionCommit::Messages {
+            messages: vec![calls],
+        }),
         entry("ses_child", SessionCommit::ToolStarted {
             tool_call_id: "call_2".into(),
         }),
@@ -381,6 +425,119 @@ async fn a_call_the_log_could_not_record_does_not_run() {
         agent.prompt("again").await.result,
         Err(Error::SessionClosed)
     ));
+}
+
+/// A log that says when it is given a tool start, and then waits.
+struct HoldsStarts {
+    reached: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl SessionLog for HoldsStarts {
+    async fn append(&self, entry: &SessionLogEntry) -> Result<(), EventSinkError> {
+        if matches!(entry.commit, SessionCommit::ToolStarted { .. }) {
+            self.reached.notify_one();
+            self.release.notified().await;
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_call_cancelled_while_its_start_is_logged_does_not_run() {
+    let timeline = Timeline::default();
+    let reached = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (client, _) = scripted_client(vec![ScriptedCall::response(tool_call_response(
+        "effect",
+        "call_1",
+        json!({}),
+    ))]);
+    let mut agent = CodingAgent::builder(client, environment())
+        .model("test/model")
+        .tools([timeline.effect_tool()])
+        .session_log(Arc::new(HoldsStarts {
+            reached: Arc::clone(&reached),
+            release: Arc::clone(&release),
+        }))
+        .build()
+        .await
+        .expect("the agent builds");
+    let control = agent.control_handle();
+
+    let (report, ()) = tokio::join!(agent.prompt("go"), async {
+        reached.notified().await;
+        assert!(control.abort());
+        release.notify_one();
+    });
+
+    assert!(
+        matches!(report.result, Err(Error::Interrupted(_))),
+        "{:?}",
+        report.result
+    );
+    assert!(timeline.all().is_empty(), "the call did not run");
+    assert_eq!(results(&agent.to_record()), [(
+        "call_1".to_owned(),
+        "Cancelled".to_owned(),
+        true
+    )]);
+    agent
+        .shutdown(ShutdownReason::Completed)
+        .await
+        .expect("the agent shuts down");
+}
+
+/// Pebble adds a reminder to the conversation after ten turns without a task
+/// tool, together with the answer to the request that carried it.
+#[tokio::test]
+async fn a_log_that_stops_near_a_task_reminder_can_be_continued() {
+    let timeline = Timeline::default();
+    let (client, _) = scripted_client(vec![ScriptedCall::response(text_response("ok")); 11]);
+    let mut agent = build(client, &timeline).await;
+    for _ in 0..11 {
+        agent
+            .prompt("go")
+            .await
+            .result
+            .expect("the prompt succeeds");
+    }
+    let session_id = agent.session().session_id().clone();
+    agent
+        .shutdown(ShutdownReason::Completed)
+        .await
+        .expect("the agent shuts down");
+
+    let whole = entries(&timeline.all());
+    let mut reminded = false;
+    for stop in 1..=whole.len() {
+        let record = SessionRecord::from_log(&session_id, whole[..stop].to_vec())
+            .expect("the log opened the session");
+        reminded |= record
+            .messages
+            .iter()
+            .any(|message| matches!(message, StoredMessage::System { .. }));
+        let answered = matches!(
+            record.messages.last(),
+            None | Some(StoredMessage::Assistant { .. })
+        );
+        let (client, _) = scripted_client(vec![ScriptedCall::response(text_response("ok"))]);
+        let mut successor =
+            CodingAgent::resume(client, environment(), record, ResumeMode::RecordedModel)
+                .build()
+                .await
+                .expect("the record resumes");
+
+        let outcome = successor.continue_prompt().await.result;
+
+        assert_eq!(outcome.is_err(), answered, "stopped at {stop}: {outcome:?}");
+        successor
+            .shutdown(ShutdownReason::Completed)
+            .await
+            .expect("the successor shuts down");
+    }
+    assert!(reminded, "the conversation got its reminder");
 }
 
 fn entry(session_id: &str, commit: SessionCommit) -> SessionLogEntry {

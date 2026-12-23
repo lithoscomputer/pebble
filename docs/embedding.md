@@ -85,7 +85,7 @@ nothing to continue, and the report says so.
 A record is taken between prompts, so on its own it loses the prompt under way
 when a process stops. `CodingAgentBuilder::session_log` installs a
 `pebble_coding_agent::state::SessionLog`, which receives an entry each time a
-conversation in the session tree changes: the session opened, a turn was
+conversation in the session tree changes: the session opened, turns were
 committed, compaction replaced the history, a tool call started, a tool call
 completed. Another process reads the entries back in order and carries on:
 
@@ -429,6 +429,12 @@ also waits for its start to be durable before it takes effect. Entries hold
 tool output and provider reasoning as the model sees them, without the
 redaction events get, so store the log with the care a session record needs.
 See [taking over a prompt](#take-over-a-prompt-in-another-process).
+
+A tool call's completion event is written before its result is logged, so every
+call that a view saw start is also seen to end, across a takeover too. When a
+process stops between the two writes, the next one reports the result as lost
+and publishes a second completion for the same call. The later one is what the
+model was told.
 
 ### Tool permissions
 

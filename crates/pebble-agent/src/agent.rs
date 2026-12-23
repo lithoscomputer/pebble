@@ -1053,6 +1053,11 @@ impl Agent {
         if let Some(source) = execution.system_error {
             return Err(AgentError::ToolSystem { source });
         }
+        // Said before the loop parks for steering: a controller may wait for
+        // this before it steers.
+        if !prompt_cancel.is_cancelled() {
+            self.emit_pending_interrupts();
+        }
         if !run {
             return Ok(0);
         }
@@ -1377,8 +1382,8 @@ impl Agent {
     /// Answers a call that a previous process already started, without running
     /// it again. A call that never started has no answer here.
     ///
-    /// A result that survived was published when the call completed. A lost
-    /// one was not, so its end is published now.
+    /// A result that survived was published before it was committed. A lost
+    /// one may not have been, so its end is published now.
     fn answer_from_progress(&self, call: &ToolCall) -> Option<ExecutedCall> {
         let progress = self.round_progress.as_ref()?;
         if let Some(result) = progress.result(&call.id) {
@@ -1422,15 +1427,17 @@ impl Agent {
         let output_stats = outcome.output_stats();
         let metadata = outcome.metadata().clone();
         let result = outcome.into_result(call);
-        if let Some(projection) = &self.conversation {
-            projection.tool_call_completed(&result);
-        }
+        // Published before it is committed: a successor does not publish the
+        // end of a call whose result it holds.
         self.emit(AgentEvent::ToolCompleted {
             result: result.clone(),
             error_kind,
             output_stats,
             metadata,
         });
+        if let Some(projection) = &self.conversation {
+            projection.tool_call_completed(&result);
+        }
         ExecutedCall {
             result,
             system_error,
@@ -2133,6 +2140,42 @@ mod tests {
                 "the surviving result was published when its call completed"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn interrupting_an_open_round_is_announced_before_the_prompt_parks() {
+        let reached = Arc::new(Notify::new());
+        let call = ToolCall::function("call_1", "park", json!({}));
+        let mut agent =
+            Agent::builder(ScriptedModel::new([text_response("steered")]), "test/model")
+                .tools([parking_tool(Arc::clone(&reached), Arc::new(Notify::new()))])
+                .messages([
+                    Message::text(Role::User, "work"),
+                    Message::new(Role::Assistant, [ContentPart::ToolCall(call)]),
+                ])
+                .round_progress(RoundProgress::default())
+                .build()
+                .expect("the agent builds");
+        let control = agent.control_handle();
+        let mut events = agent.subscribe();
+
+        let controller = async {
+            reached.notified().await;
+            assert!(control.interrupt());
+            // Steers only once it is told that the round ended.
+            while !matches!(
+                events.recv().await.expect("the agent is alive"),
+                AgentEvent::TurnInterrupted { .. }
+            ) {}
+            control.steer("go on");
+        };
+        let (outcome, ()) = timeout(PATIENCE, async {
+            tokio::join!(agent.continue_prompt(), controller)
+        })
+        .await
+        .expect("the interrupt is announced while the prompt is parked");
+
+        assert_eq!(outcome.expect("the prompt succeeds").text(), "steered");
     }
 
     #[tokio::test]

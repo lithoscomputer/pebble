@@ -257,11 +257,11 @@ impl ConversationState {
     }
 
     fn push_assistant(&mut self, message: Message) {
-        if let Some(reminder) = self.pending_task_reminder.take() {
-            self.push(reminder);
-        }
         self.totals.committed_turns += 1;
-        self.push(message);
+        // Logged as one entry: a history that ends with the reminder looks
+        // like one with no prompt to continue.
+        let turns = self.pending_task_reminder.take().into_iter();
+        self.extend(turns.chain([message]).collect());
     }
 
     fn stage_task_reminder(&mut self, tools: &agent::ToolCatalog) {
@@ -299,17 +299,24 @@ impl ConversationState {
     }
 
     fn push(&mut self, message: Message) {
+        self.extend(vec![message]);
+    }
+
+    /// Commits turns that are logged together.
+    fn extend(&mut self, messages: Vec<Message>) {
         let start = self.history.len();
         self.dirty_from = Some(self.dirty_from.map_or(start, |dirty| dirty.min(start)));
         self.round_progress = matches!(
-            &message,
-            Message::Assistant { tool_calls, .. } if !tool_calls.is_empty()
+            messages.last(),
+            Some(Message::Assistant { tool_calls, .. }) if !tool_calls.is_empty()
         )
         .then(agent::RoundProgress::default);
-        self.log(|| SessionCommit::Message {
-            message: message.to_stored_message(),
+        self.log(|| SessionCommit::Messages {
+            messages: messages.iter().map(Message::to_stored_message).collect(),
         });
-        self.history.push(message);
+        for message in messages {
+            self.history.push(message);
+        }
     }
 
     pub(super) fn replace_history(&mut self, history: History) {

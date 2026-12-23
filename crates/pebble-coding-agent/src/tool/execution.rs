@@ -504,8 +504,10 @@ impl agent::ToolMiddleware for CodingToolService {
         let tool_name = request.call().name.clone();
         // A log that did not hold the start would tell a successor that the
         // call never ran. A log that cannot be written has already stopped
-        // the prompt.
-        if self.emitter.logs_commits() && self.emitter.flush().await.is_err() {
+        // the prompt, and the round can be cancelled during the wait.
+        if self.emitter.logs_commits()
+            && (self.emitter.flush().await.is_err() || request.cancellation().is_cancelled())
+        {
             return Ok(agent::ToolOutcome::failure(
                 ToolErrorKind::Cancelled,
                 "Cancelled",

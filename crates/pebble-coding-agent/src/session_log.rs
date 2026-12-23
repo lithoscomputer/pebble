@@ -75,10 +75,11 @@ pub enum SessionCommit {
         /// The whole session as it stood.
         record: Box<SessionRecord>,
     },
-    /// The conversation gained a turn.
-    Message {
-        /// The new last turn.
-        message: StoredMessage,
+    /// The conversation gained turns.
+    Messages {
+        /// The new last turns, oldest first. Turns that are only valid
+        /// together share an entry.
+        messages: Vec<StoredMessage>,
     },
     /// Compaction replaced the conversation.
     HistoryReplaced {
@@ -143,13 +144,13 @@ impl SessionRecord {
         match (commit, folded) {
             (SessionCommit::Opened { record }, folded) => *folded = Some(*record),
             (_, None) => {}
-            (SessionCommit::Message { message }, Some(record)) => {
+            (SessionCommit::Messages { messages }, Some(record)) => {
+                record.messages.extend(messages);
                 record.round_progress = matches!(
-                    &message,
-                    StoredMessage::Assistant { tool_calls, .. } if !tool_calls.is_empty()
+                    record.messages.last(),
+                    Some(StoredMessage::Assistant { tool_calls, .. }) if !tool_calls.is_empty()
                 )
                 .then(RoundProgress::default);
-                record.messages.push(message);
             }
             (SessionCommit::HistoryReplaced { messages }, Some(record)) => {
                 record.messages = messages;

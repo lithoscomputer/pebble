@@ -58,8 +58,9 @@ pub trait ConversationProjection: Send + Sync {
     /// A tool call of the last assistant response is about to run.
     fn tool_call_started(&self, _call: &ToolCall) {}
 
-    /// A tool call that started has its result. The results are committed
-    /// together, once every call of the round has one.
+    /// A tool call that started has its result, and its
+    /// [`ToolCompleted`](crate::AgentEvent::ToolCompleted) was published. The
+    /// results are committed together, once every call of the round has one.
     fn tool_call_completed(&self, _result: &ToolResult) {}
 
     /// One ordered tool round was committed.
