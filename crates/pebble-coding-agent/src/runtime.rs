@@ -452,12 +452,10 @@ impl CodingRuntime {
 
     /// Opens this session in the log with the record it starts from.
     fn log_opened(&self) {
-        if self.emitter.logs_commits() {
-            self.emitter
-                .commit(self.session_scope.session_id(), SessionCommit::Opened {
-                    record: Box::new(self.to_record()),
-                });
-        }
+        self.emitter
+            .commit(self.session_scope.session_id(), || SessionCommit::Opened {
+                record: Box::new(self.to_record()),
+            });
     }
 
     /// Loads what the session was told, and captures where it is working.

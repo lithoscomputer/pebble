@@ -16,6 +16,7 @@ use std::time::SystemTime;
 
 use async_trait::async_trait;
 use lithos_llm::types::ToolResult;
+use pebble_agent::RoundProgress;
 use serde::{Deserialize, Serialize};
 
 use crate::SessionId;
@@ -129,40 +130,37 @@ impl SessionRecord {
             if entry.session_id != *session_id {
                 continue;
             }
-            if let SessionCommit::Opened { record } = entry.commit {
-                folded = Some(*record);
-            } else if let Some(record) = &mut folded {
-                record.apply(entry.commit);
-                record.updated_at = entry.timestamp;
-            }
+            Self::apply(&mut folded, entry.commit);
             if let Some(record) = &mut folded {
+                record.updated_at = entry.timestamp;
                 record.resume_after(entry.event_seq);
             }
         }
         folded
     }
 
-    fn apply(&mut self, commit: SessionCommit) {
-        match commit {
-            SessionCommit::Opened { record } => *self = *record,
-            SessionCommit::Message { message } => {
-                match &message {
-                    StoredMessage::Assistant { tool_calls, .. } => {
-                        self.round_progress = (!tool_calls.is_empty()).then(Default::default);
-                    }
-                    StoredMessage::ToolResults { .. } => self.round_progress = None,
-                    _ => {}
-                }
-                self.messages.push(message);
+    fn apply(folded: &mut Option<Self>, commit: SessionCommit) {
+        match (commit, folded) {
+            (SessionCommit::Opened { record }, folded) => *folded = Some(*record),
+            (_, None) => {}
+            (SessionCommit::Message { message }, Some(record)) => {
+                record.round_progress = matches!(
+                    &message,
+                    StoredMessage::Assistant { tool_calls, .. } if !tool_calls.is_empty()
+                )
+                .then(RoundProgress::default);
+                record.messages.push(message);
             }
-            SessionCommit::HistoryReplaced { messages } => self.messages = messages,
-            SessionCommit::ToolStarted { tool_call_id } => {
-                if let Some(progress) = &mut self.round_progress {
+            (SessionCommit::HistoryReplaced { messages }, Some(record)) => {
+                record.messages = messages;
+            }
+            (SessionCommit::ToolStarted { tool_call_id }, Some(record)) => {
+                if let Some(progress) = &mut record.round_progress {
                     progress.started.push(tool_call_id);
                 }
             }
-            SessionCommit::ToolCompleted { result } => {
-                if let Some(progress) = &mut self.round_progress {
+            (SessionCommit::ToolCompleted { result }, Some(record)) => {
+                if let Some(progress) = &mut record.round_progress {
                     progress.results.push(result);
                 }
             }

@@ -55,6 +55,13 @@ pub trait ConversationProjection: Send + Sync {
     /// A complete assistant response was committed.
     fn assistant_message_committed(&self, _response: &Response) {}
 
+    /// A tool call of the last assistant response is about to run.
+    fn tool_call_started(&self, _call: &ToolCall) {}
+
+    /// A tool call that started has its result. The results are committed
+    /// together, once every call of the round has one.
+    fn tool_call_completed(&self, _result: &ToolResult) {}
+
     /// One ordered tool round was committed.
     fn tool_results_committed(
         &self,

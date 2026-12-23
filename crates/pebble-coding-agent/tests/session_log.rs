@@ -11,7 +11,7 @@ use pebble_agent::{AgentError, SessionId, SessionScope, ToolScheduling};
 use pebble_coding_agent::environment::Environment;
 use pebble_coding_agent::events::{EventSinkError, Usage};
 use pebble_coding_agent::state::{
-    SessionCommit, SessionLog, SessionLogEntry, SessionRecord, StoredMessage,
+    InputContent, SessionCommit, SessionLog, SessionLogEntry, SessionRecord, StoredMessage,
 };
 use pebble_coding_agent::test_support::{
     MockEnvironment, ScriptedCall, ScriptedCompletion, ScriptedProvider, client_from,
@@ -109,14 +109,9 @@ fn results(record: &SessionRecord) -> Vec<(String, String, bool)> {
         })
         .flatten()
         .map(|result| {
-            let text = result
-                .content
-                .iter()
-                .filter_map(|part| match part {
-                    ContentPart::Text { text } => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect();
+            let text = InputContent::from(result.content.as_slice())
+                .text_content()
+                .to_owned();
             (result.tool_call_id.clone(), text, result.is_error)
         })
         .collect()

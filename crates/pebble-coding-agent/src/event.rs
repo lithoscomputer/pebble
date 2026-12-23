@@ -432,25 +432,30 @@ impl Emitter {
         })));
     }
 
-    /// Whether commits are logged. A producer checks before it builds one,
-    /// because a commit can hold a whole conversation.
+    /// Whether the pipeline has a [`SessionLog`].
     pub(crate) const fn logs_commits(&self) -> bool {
         self.logs_commits
     }
 
     /// Queues one conversation commit for the [`SessionLog`], in order with
     /// the events around it.
-    pub(crate) fn commit(&self, session_id: &SessionId, commit: SessionCommit) {
+    ///
+    /// `commit` can copy a whole conversation, so it runs only when there is a
+    /// log.
+    pub(crate) fn commit(&self, session_id: &SessionId, commit: impl FnOnce() -> SessionCommit) {
+        if !self.logs_commits {
+            return;
+        }
         self.queue(Queued::Commit(Box::new(SessionLogEntry {
-            stream_id: self
+            stream_id:  self
                 .stream_id
                 .as_deref()
                 .unwrap_or(session_id.as_str())
                 .to_owned(),
             session_id: session_id.clone(),
-            event_seq: 0,
-            timestamp: SystemTime::now(),
-            commit,
+            event_seq:  0,
+            timestamp:  SystemTime::now(),
+            commit:     commit(),
         })));
     }
 

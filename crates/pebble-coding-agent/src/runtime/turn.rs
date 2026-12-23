@@ -301,13 +301,11 @@ impl ConversationState {
     fn push(&mut self, message: Message) {
         let start = self.history.len();
         self.dirty_from = Some(self.dirty_from.map_or(start, |dirty| dirty.min(start)));
-        match &message {
-            Message::Assistant { tool_calls, .. } => {
-                self.round_progress = (!tool_calls.is_empty()).then(Default::default);
-            }
-            Message::ToolResults { .. } => self.round_progress = None,
-            _ => {}
-        }
+        self.round_progress = matches!(
+            &message,
+            Message::Assistant { tool_calls, .. } if !tool_calls.is_empty()
+        )
+        .then(agent::RoundProgress::default);
         self.log(|| SessionCommit::Message {
             message: message.to_stored_message(),
         });
@@ -334,7 +332,6 @@ impl ConversationState {
     }
 
     fn start_call(&mut self, call: &ToolCall) {
-        self.begin_tools();
         if let Some(progress) = &mut self.round_progress {
             progress.started.push(call.id.clone());
         }
@@ -353,9 +350,7 @@ impl ConversationState {
     }
 
     fn log(&self, commit: impl FnOnce() -> SessionCommit) {
-        if self.emitter.logs_commits() {
-            self.emitter.commit(&self.session_id, commit());
-        }
+        self.emitter.commit(&self.session_id, commit);
     }
 
     fn acknowledge_projection(&mut self, messages: &[LlmMessage]) {
@@ -760,7 +755,7 @@ impl agent::EventProjection for CodingAgentBridge {
                 self.state
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .start_call(call);
+                    .begin_tools();
                 self.tools.emit_started(call);
             }
             agent::AgentEvent::ToolCompleted {
@@ -769,10 +764,6 @@ impl agent::EventProjection for CodingAgentBridge {
                 output_stats,
                 metadata,
             } => {
-                self.state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .complete_call(result);
                 self.tools
                     .emit_result(result, *output_stats, *error_kind, metadata);
             }
@@ -946,6 +937,20 @@ impl agent::ConversationProjection for CodingAgentBridge {
 
     fn assistant_message_committed(&self, response: &Response) {
         self.commit_assistant(response);
+    }
+
+    fn tool_call_started(&self, call: &ToolCall) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .start_call(call);
+    }
+
+    fn tool_call_completed(&self, result: &ToolResult) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .complete_call(result);
     }
 
     fn tool_results_committed(&self, calls: &[ToolCall], results: &[ToolResult], cancelled: bool) {
