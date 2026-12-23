@@ -265,6 +265,71 @@ async fn a_takeover_at_any_point_finishes_the_prompt_and_repeats_no_effect() {
     assert_eq!(finished, 1, "only the whole log leaves nothing to continue");
 }
 
+/// A provider can send one identifier for two calls. A takeover between them
+/// must not answer the second with the first one's result.
+#[tokio::test]
+async fn calls_sent_with_one_identifier_are_recovered_apart() {
+    let first = Timeline::default();
+    let (client, _) = scripted_client(vec![
+        ScriptedCall::response(multi_tool_call_response(vec![
+            ("effect", "call_1", json!({})),
+            ("effect", "call_1", json!({})),
+        ])),
+        ScriptedCall::response(text_response("done")),
+    ]);
+    let mut agent = build(client, &first).await;
+    let session_id = agent.session().session_id().clone();
+    agent
+        .prompt("go")
+        .await
+        .result
+        .expect("the prompt succeeds");
+    agent
+        .shutdown(ShutdownReason::Completed)
+        .await
+        .expect("the agent shuts down");
+    let mut held = entries(&first.all());
+    let completed = held
+        .iter()
+        .position(|entry| matches!(entry.commit, SessionCommit::ToolCompleted { .. }))
+        .expect("a call completed");
+    held.truncate(completed + 1);
+
+    let second = Timeline::default();
+    let (client, _) = scripted_client(vec![ScriptedCall::response(text_response("done"))]);
+    let record = SessionRecord::from_log(&session_id, held).expect("the log opened the session");
+    let mut successor =
+        CodingAgent::resume(client, environment(), record, ResumeMode::RecordedModel)
+            .tools([second.effect_tool()])
+            .event_sink(Arc::new(second.clone()))
+            .build()
+            .await
+            .expect("the record resumes");
+    successor
+        .continue_prompt()
+        .await
+        .result
+        .expect("the continuation succeeds");
+
+    let answers = results(&successor.to_record());
+    let [
+        (first_id, first_text, false),
+        (second_id, second_text, false),
+    ] = answers.as_slice()
+    else {
+        panic!("each call has its own result: {answers:?}");
+    };
+    assert_ne!(first_id, second_id);
+    assert_eq!(*first_text, format!("{first_id} done"));
+    assert_eq!(*second_text, format!("{second_id} done"));
+    assert_eq!(effects(&second.all(), first_id), 0);
+    assert_eq!(effects(&second.all(), second_id), 1);
+    successor
+        .shutdown(ShutdownReason::Completed)
+        .await
+        .expect("the successor shuts down");
+}
+
 /// The record's messages at the precision they are stored with.
 fn stored(record: &SessionRecord) -> Vec<StoredMessage> {
     let json = serde_json::to_string(&record.messages).expect("the messages serialize");
