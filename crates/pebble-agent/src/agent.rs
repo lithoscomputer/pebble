@@ -14,6 +14,7 @@ use lithos_llm::types::{
 use serde_json::Value;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use crate::SessionScope;
 use crate::control::{AgentControlHandle, CompletionReadiness, Control};
@@ -354,7 +355,17 @@ impl AgentBuilder {
         for middleware in self.tool_middleware {
             tool_system = tool_system.middleware(middleware);
         }
+        let call_ids = self
+            .messages
+            .iter()
+            .flat_map(Message::content)
+            .filter_map(|part| match part {
+                ContentPart::ToolCall(call) => Some(call.id.clone()),
+                _ => None,
+            })
+            .collect();
         Ok(Agent {
+            call_ids,
             session: self.session,
             model_service: self.model_service,
             model: self.model,
@@ -466,6 +477,9 @@ pub struct Agent {
     model:         String,
     system_prompt: String,
     messages:      Vec<Message>,
+    /// Every call identifier this agent has seen, including those a lifecycle
+    /// stage has since removed from `messages`.
+    call_ids:      HashSet<String>,
     tool_system:   ToolSystem,
     lifecycle:     Option<Arc<dyn AgentLifecycle>>,
     conversation:  Option<Arc<dyn ConversationProjection>>,
@@ -816,7 +830,7 @@ impl Agent {
                     request: request.clone(),
                 });
 
-                let response = match self
+                let mut response = match self
                     .stream_response(request, prompt_cancel, &round_cancel)
                     .await?
                 {
@@ -829,6 +843,7 @@ impl Agent {
                 let turn = turn_count;
                 turn_count += 1;
 
+                self.make_call_ids_unique(&mut response);
                 self.commit_assistant_message(&response);
 
                 // The assistant turn is committed, and the lifecycle can take a
@@ -1125,6 +1140,24 @@ impl Agent {
             message,
             attribution,
         });
+    }
+
+    /// Gives a new identifier to each call whose own is empty or was used
+    /// before.
+    ///
+    /// Some providers send no identifier, or send the same ones in every turn.
+    /// Results, events, and approvals name a call by its identifier alone, so
+    /// two calls must not share one. The history that goes back to the provider
+    /// carries the new identifier on both the call and its result.
+    fn make_call_ids_unique(&mut self, response: &mut Response) {
+        for part in &mut response.content {
+            if let ContentPart::ToolCall(call) = part
+                && (call.id.is_empty() || !self.call_ids.insert(call.id.clone()))
+            {
+                call.id = format!("call_{}", Uuid::new_v4().simple());
+                self.call_ids.insert(call.id.clone());
+            }
+        }
     }
 
     fn commit_assistant_message(&mut self, response: &Response) {
@@ -2274,6 +2307,80 @@ mod tests {
             "middleware:after",
             "event:complete",
         ]);
+    }
+
+    /// Clears the history between turns, as compaction does.
+    struct Forgetting;
+
+    #[async_trait]
+    impl AgentLifecycle for Forgetting {
+        async fn before_model(
+            &self,
+            context: TurnContext<'_>,
+            _cancel: &CancellationToken,
+        ) -> StdResult<ConversationUpdate, LifecycleError> {
+            Ok(if context.turn() == 2 {
+                ConversationUpdate::replace(vec![Message::text(Role::User, "summary")])
+            } else {
+                ConversationUpdate::unchanged()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repeated_call_identifier_is_replaced_before_anyone_sees_it() {
+        let calls = |ids: &[&str]| {
+            response(ids.iter().map(|id| {
+                ContentPart::ToolCall(ToolCall::function(*id, "count", json!({"from": id})))
+            }))
+        };
+        // `call_1` is taken by the history the agent starts from.
+        let (model, requests) = ScriptedModel::recording([
+            calls(&["tool-0", "tool-0", "", "call_1"]),
+            calls(&["tool-0", "fresh"]),
+            calls(&["fresh"]),
+            text_response("done"),
+        ]);
+        let mut agent = Agent::builder(model, "test/model")
+            .tools([counting_tool(Arc::default())])
+            .messages(conversation_paused_on_a_tool_result())
+            .lifecycle(Arc::new(Forgetting))
+            .build()
+            .expect("the agent builds");
+        let mut events = agent.subscribe();
+
+        agent.prompt("work").await.expect("the prompt succeeds");
+
+        let mut committed = Vec::new();
+        let mut started = Vec::new();
+        let mut completed = Vec::new();
+        for event in drained(&mut events) {
+            match event {
+                AgentEvent::AssistantMessage { response } => {
+                    committed.extend(response.content.into_iter().filter_map(|part| match part {
+                        ContentPart::ToolCall(call) => Some(call.id),
+                        _ => None,
+                    }));
+                }
+                AgentEvent::ToolStarted { call } => started.push(call.id),
+                AgentEvent::ToolCompleted { result, .. } => completed.push(result.tool_call_id),
+                _ => {}
+            }
+        }
+        assert_eq!(committed.len(), 7);
+        assert_eq!(committed[0], "tool-0", "an identifier is kept at first use");
+        assert_eq!(committed[5], "fresh");
+        let distinct: HashSet<&str> = committed
+            .iter()
+            .map(String::as_str)
+            .chain(["call_1", ""])
+            .collect();
+        assert_eq!(distinct.len(), 9, "{committed:?}");
+        assert_eq!(started, committed);
+        assert_eq!(completed, committed);
+        for request in requests.lock().expect("the request lock is healthy").iter() {
+            validate_context(request.messages()).expect("every call is paired with its result");
+        }
     }
 
     #[tokio::test]
