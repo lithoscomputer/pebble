@@ -56,6 +56,21 @@ pub enum AgentError {
     /// its last message is the model's own.
     #[error("the conversation ends with the model's answer, so there is no prompt to continue")]
     NothingToContinue,
+    /// The last tool round has calls with no result, so the model cannot be
+    /// asked. [`Agent::resume_prompt`](crate::Agent::resume_prompt) takes
+    /// their answers.
+    #[error("tool calls are still pending: {}", .tool_call_ids.join(", "))]
+    ToolCallsPending {
+        /// The provider's identifiers of the pending calls.
+        tool_call_ids: Vec<String>,
+    },
+    /// An answer named a call that is not pending. The call is unknown, it
+    /// already has its result, or the same answer was given twice.
+    #[error("tool call `{tool_call_id}` is not pending")]
+    ToolCallNotPending {
+        /// The identifier the answer named.
+        tool_call_id: String,
+    },
     /// Two tools resolved to the same model-visible name for one turn.
     #[error("tool `{name}` was resolved more than once for one turn")]
     DuplicateTool {

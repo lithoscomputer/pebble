@@ -107,6 +107,15 @@ impl Control {
         (cancel, steering)
     }
 
+    /// The token of the round in progress, which starts with the prompt.
+    pub(crate) fn round_cancel(&self) -> CancellationToken {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .round_cancel
+            .clone()
+    }
+
     /// Records `reached` as the prompt's limit unless it already has one, and
     /// returns the limit that stands.
     pub(crate) fn reach_limit(&self, reached: Option<PromptLimit>) -> Option<PromptLimit> {

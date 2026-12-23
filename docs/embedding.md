@@ -560,6 +560,68 @@ The public verbs are `prompt`, `steer`, `follow_up`, `abort`, and
 exposing mutable agent state. Its control handle can also close the agent and
 clone or drain pending steering and follow-ups.
 
+### Calls answered outside the process
+
+A tool can run somewhere else, such as in the user's browser, and a person can
+take hours to answer. The prompt does not have to wait. A `ToolService` or a
+`ToolMiddleware` returns `ToolOutcome::pending()` for such a call, the other
+calls of the round finish, and `prompt` returns with the call in
+`PromptOutcome::pending_calls`. The process can then end.
+
+The messages show which calls are pending, so an agent built later from the
+same messages continues the prompt with the answers:
+
+```rust,no_run
+use lithos_llm::Client;
+use lithos_llm::types::Message;
+use pebble_agent::{Agent, AgentError, ToolAnswer, ToolOutcome};
+
+async fn answer_photo(
+    client: Client,
+    messages: Vec<Message>,
+    tool_call_id: &str,
+    caption: String,
+) -> Result<Vec<Message>, AgentError> {
+    let mut agent = Agent::builder(client, "claude-sonnet-5")
+        .messages(messages)
+        .build()
+        .expect("the configuration is valid");
+    let answer = ToolAnswer::outcome(tool_call_id, ToolOutcome::success(caption.into()));
+    let outcome = agent.resume_prompt([answer]).await?;
+    if outcome.pending_calls().is_empty() {
+        println!("{}", outcome.text());
+    }
+    Ok(agent.messages().to_vec())
+}
+
+fn main() {}
+```
+
+`ToolAnswer::outcome` supplies a result, or a failure when a person said no.
+`ToolAnswer::run` runs the call in this process, for a call that waited only for
+permission; it passes through the middleware again, which must now let it
+through. The model is asked again once every pending call has a result. Until
+then `resume_prompt` commits the answers it was given and returns with the rest,
+and `prompt` refuses new input with `AgentError::ToolCallsPending`. An answer to
+a call that is not pending, such as one delivered twice, is refused with
+`AgentError::ToolCallNotPending` and changes nothing.
+
+The application stores the messages, delivers the calls, and makes sure two
+processes do not resume the same conversation at once. An abort or an interrupt
+while the round is running answers its pending calls as `Cancelled`, and the
+application tells whatever holds them.
+
+Limits cover the whole prompt, across every resume on the same agent. A new
+agent does not know what the prompt has used. An application that sets
+`AgentConfig::max_tool_rounds` or `AgentConfig::max_turns` stores
+`PromptOutcome::tool_round_count` and `turn_count`, and gives the next agent
+what is left. Time is the application's own to measure:
+`AgentControlHandle::wrap_up` acts only on a running prompt, so a deadline that
+passes while a call is pending has to be applied after the prompt resumes.
+
+`CodingAgent` and `ToolRunner` wait for every call in place. There a pending
+outcome becomes a failed call.
+
 The coding layer has the same concise path for application tools. This
 example uses `pebble-coding-agent` and `serde_json`:
 
