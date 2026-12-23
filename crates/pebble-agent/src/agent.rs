@@ -2311,6 +2311,7 @@ mod tests {
 
     /// Clears the history between turns, as compaction does.
     struct Forgetting;
+
     #[async_trait]
     impl AgentLifecycle for Forgetting {
         async fn before_model(
