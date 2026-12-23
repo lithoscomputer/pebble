@@ -713,9 +713,13 @@ Limits cover the whole prompt, across every resume on the same agent. A new
 agent does not know what the prompt has used. An application that sets
 `AgentConfig::max_tool_rounds` or `AgentConfig::max_turns` stores
 `PromptOutcome::tool_round_count` and `turn_count`, and gives the next agent
-what is left. Time is the application's own to measure:
-`AgentControlHandle::wrap_up` acts only on a running prompt, so a deadline that
-passes while a call is pending has to be applied after the prompt resumes.
+what is left.
+
+A time limit covers only the time the prompt runs, so the time a person takes to
+answer does not use it up. `Agent` has no clock of its own. An application that
+sets a time limit stops its clock when `prompt` returns with pending calls,
+starts it again with the time left when it calls `resume_prompt`, and calls
+`AgentControlHandle::wrap_up` when that time runs out.
 
 `CodingAgent` and `ToolRunner` wait for every call in place. There a pending
 outcome becomes a failed call.
