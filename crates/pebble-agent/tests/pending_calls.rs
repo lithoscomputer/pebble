@@ -137,7 +137,11 @@ fn counting(name: &str, runs: &Arc<AtomicUsize>) -> Tool {
     Tool::function(name, name, json!({}), move |context, _arguments| {
         runs.fetch_add(1, Ordering::SeqCst);
         let output = format!("{} ran", context.tool_name());
-        async move { Ok(output.into()) }
+        async move {
+            // Lets a call that wrongly runs beside this one start before it ends.
+            yield_now().await;
+            Ok(output.into())
+        }
     })
     .expect("the tool is valid")
 }
@@ -214,6 +218,10 @@ fn result(id: &str, text: &str, is_error: bool) -> (String, String, bool) {
     (id.to_owned(), text.to_owned(), is_error)
 }
 
+fn supplied(id: &str, text: &str) -> ToolAnswer {
+    ToolAnswer::outcome(id, ToolOutcome::success(text.into()))
+}
+
 fn drained(receiver: &mut broadcast::Receiver<AgentEvent>) -> Vec<AgentEvent> {
     let mut events = Vec::new();
     while let Ok(event) = receiver.try_recv() {
@@ -268,9 +276,8 @@ async fn a_prompt_returns_with_a_pending_call_and_another_agent_resumes_it() {
     }
     assert_eq!(second.messages(), first.messages(), "nothing was committed");
 
-    let from_device = || ToolAnswer::outcome("call_0", ToolOutcome::success("photo".into()));
     let outcome = second
-        .resume_prompt([from_device()])
+        .resume_prompt([supplied("call_0", "photo")])
         .await
         .expect("the prompt resumes");
 
@@ -289,7 +296,7 @@ async fn a_prompt_returns_with_a_pending_call_and_another_agent_resumes_it() {
     assert_eq!(fixture.device.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.request_count(), 2);
 
-    let repeated = second.resume_prompt([from_device()]).await;
+    let repeated = second.resume_prompt([supplied("call_0", "photo")]).await;
     assert!(
         matches!(&repeated, Err(AgentError::ToolCallNotPending { tool_call_id }) if tool_call_id == "call_0"),
         "{repeated:?}"
@@ -311,19 +318,13 @@ async fn the_model_is_not_asked_until_every_pending_call_is_answered() {
 
     // One wrong answer refuses the good one beside it.
     let mixed = agent
-        .resume_prompt([
-            ToolAnswer::outcome("call_1", ToolOutcome::success("second".into())),
-            ToolAnswer::run("call_9"),
-        ])
+        .resume_prompt([supplied("call_1", "second"), ToolAnswer::run("call_9")])
         .await;
     assert!(matches!(mixed, Err(AgentError::ToolCallNotPending { .. })));
     assert_eq!(agent.messages().len(), 2);
 
     let outcome = agent
-        .resume_prompt([ToolAnswer::outcome(
-            "call_1",
-            ToolOutcome::success("second".into()),
-        )])
+        .resume_prompt([supplied("call_1", "second")])
         .await
         .expect("a partial answer is accepted");
     assert_eq!(ids(outcome.pending_calls()), ["call_0"]);
@@ -476,10 +477,7 @@ async fn a_cancelled_resume_keeps_the_answers_it_was_given() {
 
     let aborted = agent
         .resume_prompt_with_cancellation(
-            [
-                ToolAnswer::outcome("call_1", ToolOutcome::success("arrived".into())),
-                ToolAnswer::run("call_2"),
-            ],
+            [supplied("call_1", "arrived"), ToolAnswer::run("call_2")],
             &cancel,
         )
         .await;
@@ -544,12 +542,7 @@ async fn a_tool_system_failure_strands_no_call() {
 
     // A failure in a round that ran ends the prompt with every call answered.
     discovery.store(false, Ordering::SeqCst);
-    let failed = agent
-        .resume_prompt([ToolAnswer::outcome(
-            "call_0",
-            ToolOutcome::success("photo".into()),
-        )])
-        .await;
+    let failed = agent.resume_prompt([supplied("call_0", "photo")]).await;
     assert!(matches!(failed, Err(AgentError::ToolSystem { .. })));
     assert!(agent.pending_calls().is_empty());
     assert_paired(agent.messages());
@@ -557,20 +550,19 @@ async fn a_tool_system_failure_strands_no_call() {
 
 #[tokio::test]
 async fn a_resumed_prompt_keeps_the_round_budget_it_has_left() {
-    let photo = || ToolAnswer::outcome("call_0", ToolOutcome::success("photo".into()));
-    let script = || [asks_for(&["device"]), asks_for(&["local"])];
-    let limited = |fixture: &Fixture, limit| {
-        fixture.builder(script()).config(AgentConfig {
-            max_tool_rounds: Some(limit),
+    let fixture = Fixture::new();
+    let mut agent = fixture
+        .builder([asks_for(&["device"]), asks_for(&["local"])])
+        .config(AgentConfig {
+            max_tool_rounds: Some(1),
             ..AgentConfig::default()
         })
-    };
-    let fixture = Fixture::new();
-    let mut agent = limited(&fixture, 1).build().expect("the agent builds");
+        .build()
+        .expect("the agent builds");
     let outcome = agent.prompt("work").await.expect("the prompt returns");
     assert_eq!(outcome.tool_round_count(), 1);
 
-    let exhausted = agent.resume_prompt([photo()]).await;
+    let exhausted = agent.resume_prompt([supplied("call_0", "photo")]).await;
 
     assert!(
         matches!(exhausted, Err(AgentError::ToolRoundsExhausted { limit: 1 })),
@@ -588,7 +580,7 @@ async fn a_resumed_prompt_keeps_the_round_budget_it_has_left() {
     ]);
     agent.prompt("work").await.expect("the prompt returns");
     let outcome = agent
-        .resume_prompt([photo()])
+        .resume_prompt([supplied("call_0", "photo")])
         .await
         .expect("the prompt resumes");
     assert_eq!(
@@ -605,48 +597,40 @@ async fn a_resumed_prompt_keeps_the_round_budget_it_has_left() {
 
 #[tokio::test]
 async fn resumed_calls_keep_the_order_their_whole_round_needs() {
-    let open = Arc::new(AtomicBool::new(false));
-    let running = Arc::new(AtomicUsize::new(0));
-    let overlaps = Arc::new(AtomicUsize::new(0));
-    let (active, overlapped) = (Arc::clone(&running), Arc::clone(&overlaps));
-    let device = Tool::function(
-        "device",
-        "device",
-        json!({}),
-        move |_context, _arguments| {
-            let (active, overlapped) = (Arc::clone(&active), Arc::clone(&overlapped));
-            async move {
-                overlapped.fetch_add(active.fetch_add(1, Ordering::SeqCst), Ordering::SeqCst);
-                yield_now().await;
-                active.fetch_sub(1, Ordering::SeqCst);
-                Ok("photo".into())
-            }
-        },
-    )
-    .expect("the tool is valid");
-    let model = ScriptedModel {
-        responses: Mutex::new([asks_for(&["ordered", "device", "device"]), answer("done")].into()),
-        requests:  Requests::default(),
-    };
-    let mut agent = Agent::builder(model, "test/model")
-        .tools([
-            counting("ordered", &Arc::default()).with_scheduling(ToolScheduling::Sequential),
-            device,
-        ])
-        .tool_middleware(Arc::new(Gate {
-            open: Arc::clone(&open),
-        }))
+    let fixture = Fixture::new();
+    let ordered = counting("ordered", &Arc::default()).with_scheduling(ToolScheduling::Sequential);
+    let mut agent = fixture
+        .builder([asks_for(&["ordered", "device", "device"]), answer("done")])
+        .tools([ordered])
         .build()
         .expect("the agent builds");
     agent.prompt("work").await.expect("the prompt returns");
-    open.store(true, Ordering::SeqCst);
+    fixture.open.store(true, Ordering::SeqCst);
+    let mut events = agent.subscribe();
 
     agent
         .resume_prompt([ToolAnswer::run("call_1"), ToolAnswer::run("call_2")])
         .await
         .expect("the prompt resumes");
 
-    assert_eq!(overlaps.load(Ordering::SeqCst), 0);
+    let order: Vec<_> = drained(&mut events)
+        .into_iter()
+        .filter_map(|event| match event {
+            AgentEvent::ToolStarted { call } => Some(("start", call.id)),
+            AgentEvent::ToolCompleted { result, .. } => Some(("end", result.tool_call_id)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        order,
+        [
+            ("start", "call_1"),
+            ("end", "call_1"),
+            ("start", "call_2"),
+            ("end", "call_2")
+        ]
+        .map(|(step, id)| (step, id.to_owned()))
+    );
 }
 
 /// Cancels the prompt from inside discovery, which then fails or never ends.
@@ -695,10 +679,7 @@ async fn cancelling_a_resume_during_discovery_keeps_the_answers_it_was_given() {
         let aborted = timeout(
             PATIENCE,
             agent.resume_prompt_with_cancellation(
-                [
-                    ToolAnswer::outcome("call_0", ToolOutcome::success("arrived".into())),
-                    ToolAnswer::run("call_1"),
-                ],
+                [supplied("call_0", "arrived"), ToolAnswer::run("call_1")],
                 &cancel,
             ),
         )
@@ -731,16 +712,10 @@ async fn an_interrupt_during_a_resume_is_announced_before_the_prompt_parks() {
         .expect("the agent builds");
     agent.prompt("work").await.expect("the prompt returns");
 
-    let outcome = timeout(
-        PATIENCE,
-        agent.resume_prompt([ToolAnswer::outcome(
-            "call_0",
-            ToolOutcome::success("photo".into()),
-        )]),
-    )
-    .await
-    .expect("the prompt does not hang")
-    .expect("the prompt completes");
+    let outcome = timeout(PATIENCE, agent.resume_prompt([supplied("call_0", "photo")]))
+        .await
+        .expect("the prompt does not hang")
+        .expect("the prompt completes");
 
     assert_eq!(outcome.text(), "steered");
 }
@@ -775,10 +750,7 @@ async fn a_projection_sees_each_part_of_the_round_with_its_own_calls() {
 
     agent.prompt("work").await.expect("the prompt returns");
     agent
-        .resume_prompt([
-            ToolAnswer::outcome("call_2", ToolOutcome::success("two".into())),
-            ToolAnswer::outcome("call_0", ToolOutcome::success("zero".into())),
-        ])
+        .resume_prompt([supplied("call_2", "two"), supplied("call_0", "zero")])
         .await
         .expect("the prompt resumes");
 

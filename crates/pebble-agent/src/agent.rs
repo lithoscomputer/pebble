@@ -26,7 +26,7 @@ use crate::model::ModelService;
 use crate::tool::ToolCallRequest;
 use crate::tool::{
     CANCELLED, StaticToolService, Tool, ToolAnswer, ToolAnswerKind, ToolCatalog, ToolErrorKind,
-    ToolMiddleware, ToolOutcome, ToolOutputMetadata, ToolScheduling, ToolService, ToolSystem,
+    ToolMiddleware, ToolOutcome, ToolScheduling, ToolService, ToolSystem,
 };
 use crate::turn::{
     AfterAnswerAction, AgentLifecycle, ConversationUpdate, LifecycleError, TurnContext,
@@ -486,9 +486,7 @@ impl PromptOutcome {
 
     /// The number of model turns completed for this prompt.
     ///
-    /// This and the other counts include what the prompt did before it was
-    /// resumed, as long as the same agent resumed it. A new agent counts from
-    /// zero.
+    /// Like the other counts, this goes on across a resume on the same agent.
     #[must_use]
     pub const fn turn_count(&self) -> usize {
         self.progress.turns
@@ -754,10 +752,10 @@ impl Agent {
     /// [`steer`](Self::steer) and answer the pending calls with a
     /// [`ToolOutcome::failure`]. The model then sees both.
     ///
-    /// Turn numbers and the [`AgentConfig::max_tool_rounds`] budget go on from
-    /// where this agent left them, and start from zero in a new agent. Dropping
-    /// the future after work starts permanently closes the agent, as with
-    /// `prompt`.
+    /// Turn numbers and the tool-round budget go on from where this agent left
+    /// them; [`AgentConfig::max_tool_rounds`] says what to do for a new agent.
+    /// Dropping the future after work starts permanently closes the agent, as
+    /// with `prompt`.
     ///
     /// # Errors
     ///
@@ -805,7 +803,7 @@ impl Agent {
     /// Checks that the conversation is in the state `start` begins from.
     fn check_start(&self, start: &PromptStart) -> Result<()> {
         let pending = self.pending_calls();
-        let answers = match start {
+        match start {
             PromptStart::Message(message) if message.content.is_empty() => {
                 return Err(AgentError::EmptyInput);
             }
@@ -815,15 +813,17 @@ impl Agent {
                 });
             }
             PromptStart::Message(_) => return Ok(()),
-            PromptStart::Continue => [].as_slice(),
-            PromptStart::Resume(answers) => answers,
-        };
-        let mut unanswered: HashSet<&str> = pending.iter().map(|call| call.id.as_str()).collect();
-        for answer in answers {
-            if !unanswered.remove(answer.tool_call_id()) {
-                return Err(AgentError::ToolCallNotPending {
-                    tool_call_id: answer.tool_call_id().to_owned(),
-                });
+            PromptStart::Continue => {}
+            PromptStart::Resume(answers) => {
+                let mut unanswered: HashSet<&str> =
+                    pending.iter().map(|call| call.id.as_str()).collect();
+                for answer in answers {
+                    if !unanswered.remove(answer.tool_call_id()) {
+                        return Err(AgentError::ToolCallNotPending {
+                            tool_call_id: answer.tool_call_id().to_owned(),
+                        });
+                    }
+                }
             }
         }
         if pending.is_empty() && !self.has_unfinished_prompt() {
@@ -912,11 +912,6 @@ impl Agent {
                     if !pending_calls.is_empty() {
                         return Ok(self.pause(pending_calls, progress));
                     }
-                    // Before the loop waits for steering: a controller may
-                    // steer only once it hears of the interrupt.
-                    if !prompt_cancel.is_cancelled() {
-                        self.emit_pending_interrupts();
-                    }
                 }
                 None
             }
@@ -932,6 +927,8 @@ impl Agent {
                     return Err(AgentError::Aborted);
                 }
 
+                // A controller may steer only once it hears of the interrupt.
+                self.emit_pending_interrupts();
                 if !self.control.wait_until_resumed(prompt_cancel).await {
                     return Err(AgentError::Aborted);
                 }
@@ -1057,7 +1054,9 @@ impl Agent {
                         Err(source) => {
                             let calls = tool_calls(&response.content);
                             if !calls.is_empty() {
-                                self.answer_calls_as_cancelled(turn, &calls, &tools).await;
+                                let results =
+                                    self.answer_calls_as_cancelled(turn, &calls, &tools).await;
+                                self.commit_tool_results(&calls, &results, true);
                             }
                             return Err(AgentError::Lifecycle { source });
                         }
@@ -1132,7 +1131,8 @@ impl Agent {
                 if let Some(limit) = self.config.max_tool_rounds
                     && progress.tool_rounds >= limit
                 {
-                    self.answer_calls_as_cancelled(turn, &calls, &tools).await;
+                    let results = self.answer_calls_as_cancelled(turn, &calls, &tools).await;
+                    self.commit_tool_results(&calls, &results, true);
                     self.emit(AgentEvent::ToolRoundsExhausted { limit });
                     return Err(AgentError::ToolRoundsExhausted { limit });
                 }
@@ -1280,23 +1280,21 @@ impl Agent {
         }
     }
 
-    /// Commits every call as `Cancelled` without running one.
+    /// Answers every call as `Cancelled` without running one.
     async fn answer_calls_as_cancelled(
-        &mut self,
+        &self,
         turn: usize,
         calls: &[ToolCall],
         tools: &ToolCatalog,
-    ) {
+    ) -> Vec<ToolResult> {
         let fired = CancellationToken::new();
         fired.cancel();
-        let results: Vec<_> = self
-            .execute_tools(turn, calls, calls, tools, &fired, &fired)
+        self.execute_tools(turn, calls, calls, tools, &fired, &fired)
             .await
             .results
             .into_iter()
             .flatten()
-            .collect();
-        self.commit_tool_results(calls, &results, true);
+            .collect()
     }
 
     /// Ends this run of the loop with calls pending.
@@ -1333,26 +1331,29 @@ impl Agent {
         // Discovery comes before any answer is used, so its failure leaves the
         // round as it was and the caller can resume again. A cancellation wins
         // over it: the answers at hand are committed and no call runs.
-        let mut executed = ToolRoundExecution::from_calls(Vec::new());
-        if !to_run.is_empty() {
-            let discovered = tokio::select! {
+        let tools = if to_run.is_empty() {
+            None
+        } else {
+            tokio::select! {
                 biased;
                 () = round_cancel.cancelled() => None,
-                tools = self.discover_tools(turn) => Some(tools),
-            };
-            match discovered {
-                Some(Ok(tools)) => {
-                    // The calls that already have results still decide whether
-                    // the rest of their round may run side by side.
-                    let round = last_round(&self.messages).0;
-                    executed = self
-                        .execute_tools(turn, &to_run, &round, &tools, prompt_cancel, &round_cancel)
-                        .await;
-                }
-                Some(Err(error)) if !round_cancel.is_cancelled() => return Err(error),
-                Some(Err(_)) | None => {}
+                tools = self.discover_tools(turn) => match tools {
+                    Ok(tools) => Some(tools),
+                    Err(_) if round_cancel.is_cancelled() => None,
+                    Err(error) => return Err(error),
+                },
             }
-        }
+        };
+        let executed = match tools {
+            Some(tools) => {
+                // The calls that already have results still decide whether the
+                // rest of their round may run side by side.
+                let round = last_round(&self.messages).0;
+                self.execute_tools(turn, &to_run, &round, &tools, prompt_cancel, &round_cancel)
+                    .await
+            }
+            None => ToolRoundExecution::from_calls(Vec::new()),
+        };
         let mut ran = executed.results.into_iter();
         let results = calls
             .iter()
@@ -1445,26 +1446,18 @@ impl Agent {
         let mut answered = Vec::with_capacity(calls.len());
         let mut results = Vec::with_capacity(calls.len());
         let mut pending = Vec::new();
-        for (call, result) in calls.into_iter().zip(execution.results) {
-            let result = match result {
-                None if may_wait => {
-                    pending.push(call);
-                    continue;
+        for (call, mut result) in calls.into_iter().zip(execution.results) {
+            if result.is_none() && !may_wait {
+                let cancelled = ToolOutcome::failure(ToolErrorKind::Cancelled, CANCELLED);
+                result = self.complete_tool(&call, cancelled, None).result;
+            }
+            match result {
+                Some(result) => {
+                    answered.push(call);
+                    results.push(result);
                 }
-                None => {
-                    let result = cancelled_tool_result(&call);
-                    self.emit(AgentEvent::ToolCompleted {
-                        result:       result.clone(),
-                        error_kind:   Some(ToolErrorKind::Cancelled),
-                        output_stats: None,
-                        metadata:     ToolOutputMetadata::default(),
-                    });
-                    result
-                }
-                Some(result) => result,
-            };
-            answered.push(call);
-            results.push(result);
+                None => pending.push(call),
+            }
         }
         if !results.is_empty() {
             self.commit_tool_results(&answered, &results, cancelled);
