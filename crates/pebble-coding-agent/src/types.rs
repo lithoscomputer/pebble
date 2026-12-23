@@ -37,7 +37,9 @@ pub use self::todo::{
     TodoCreatedProps, TodoDeletedProps, TodoListKind, TodoListProjection, TodoProjection,
     TodoStatus, TodoUpdatedProps,
 };
-pub use self::tool::{PermissionLevel, ToolCategory, ToolErrorKind, ToolSource, ToolSummary};
+pub use self::tool::{
+    PermissionLevel, ToolApprovalOutcome, ToolCategory, ToolErrorKind, ToolSource, ToolSummary,
+};
 pub(crate) use self::tool::{parse_qualified_name, sanitize_mcp_name};
 use crate::compaction::{CompactionReason, CompactionResult, is_threshold_reason};
 use crate::error::ErrorData;
@@ -1114,6 +1116,41 @@ pub enum CodingEvent {
         /// The parsed call arguments.
         arguments:    serde_json::Value,
     },
+    /// A permission layer is about to put a tool call to the application's
+    /// approval service.
+    ///
+    /// The event sink has accepted this event before the service is asked, so
+    /// a person never sees a request the stream does not hold. It follows the
+    /// call's [`ToolCallStarted`](Self::ToolCallStarted), which carries the
+    /// arguments, and precedes one
+    /// [`ToolApprovalResolved`](Self::ToolApprovalResolved) with the same
+    /// `tool_call_id`. A call has at most one approval open at a time; one
+    /// that passes several permission layers can have several in turn.
+    ///
+    /// An approval stays unresolved in the stream when the process stops, the
+    /// prompt is dropped, or the stream itself fails while it is open.
+    ToolApprovalRequested {
+        /// The tool's registered name.
+        tool_name:    String,
+        /// The provider's identifier for the call.
+        tool_call_id: String,
+        /// The access the built-in permission table judges this tool to need.
+        /// A tool the table does not know is [`ToolCategory::Shell`], the
+        /// category it guards most.
+        category:     ToolCategory,
+    },
+    /// An approval ended.
+    ///
+    /// The event sink has accepted this event before an allowed call goes on
+    /// to run.
+    ToolApprovalResolved {
+        /// The tool's registered name.
+        tool_name:    String,
+        /// The provider's identifier for the call.
+        tool_call_id: String,
+        /// How the approval ended.
+        outcome:      ToolApprovalOutcome,
+    },
     /// A fragment of a running tool's output.
     ToolCallOutputDelta {
         /// The fragment.
@@ -1596,6 +1633,32 @@ impl CodingEvent {
                     tool = tool_name.as_str(),
                     tool_call_id,
                     "Tool call started"
+                );
+            }
+            Self::ToolApprovalRequested {
+                tool_name,
+                tool_call_id,
+                category,
+            } => {
+                info!(
+                    session_id,
+                    tool = tool_name.as_str(),
+                    tool_call_id,
+                    category = category.as_str(),
+                    "Tool approval requested"
+                );
+            }
+            Self::ToolApprovalResolved {
+                tool_name,
+                tool_call_id,
+                outcome,
+            } => {
+                info!(
+                    session_id,
+                    tool = tool_name.as_str(),
+                    tool_call_id,
+                    outcome = outcome.as_str(),
+                    "Tool approval resolved"
                 );
             }
             Self::ToolCallCompleted {

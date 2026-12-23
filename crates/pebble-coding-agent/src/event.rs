@@ -757,6 +757,11 @@ impl SessionBoundEmitter {
         );
     }
 
+    /// Waits until every event queued before this call has reached the sink.
+    pub(crate) async fn flush(&self) -> StdResult<u64, EventPipelineError> {
+        self.emitter.flush().await
+    }
+
     /// Reports how much output the running tool produced.
     ///
     /// The last report wins; the execution layer drains it once the tool

@@ -25,5 +25,5 @@ pub use crate::types::{
     McpServerStatus, McpToolSummary, MemoryFileSummary, PermissionLevel, SkillActivationSource,
     SkillSummary, SkippedSkill, SkippedSkillReason, TodoCreatedProps, TodoDeletedProps,
     TodoListKind, TodoListProjection, TodoProjection, TodoStatus, TodoUpdatedProps, TokenCounts,
-    ToolCategory, ToolErrorKind, ToolSource, ToolSummary, Usage,
+    ToolApprovalOutcome, ToolCategory, ToolErrorKind, ToolSource, ToolSummary, Usage,
 };

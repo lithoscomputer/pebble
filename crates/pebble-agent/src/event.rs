@@ -95,7 +95,7 @@ pub enum AgentEvent {
     },
     /// A tool emitted incremental output for an observer.
     ToolOutputDelta {
-        /// The provider's call identifier.
+        /// The identifier of the call, as in its `ToolStarted` event.
         tool_call_id: String,
         /// The fragment.
         delta:        String,

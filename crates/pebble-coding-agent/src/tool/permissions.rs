@@ -12,7 +12,9 @@ use pebble_agent::{
 
 use super::native::NativeTool;
 use crate::SessionScope;
-use crate::types::{PermissionLevel, ToolCategory};
+use crate::event::SessionBoundEmitter;
+use crate::redact::Redactor;
+use crate::types::{CodingEvent, PermissionLevel, ToolApprovalOutcome, ToolCategory};
 
 /// What one permission policy requires for a tool.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -56,13 +58,125 @@ pub enum ApprovalDecision {
 #[async_trait]
 pub trait ToolApprovalService: Send + Sync {
     /// Approves or refuses a call after its arguments have been validated.
+    ///
+    /// In a coding agent and a [`ToolRunner`](crate::tools::ToolRunner), the
+    /// event sink has accepted
+    /// [`ToolApprovalRequested`](CodingEvent::ToolApprovalRequested) before
+    /// this is called.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ToolSystemError`] when the approval channel itself failed,
+    /// which ends the prompt. A refusal is an [`ApprovalDecision::Deny`].
     async fn approve(
         &self,
         request: &ToolCallRequest,
     ) -> StdResult<ApprovalDecision, ToolSystemError>;
 }
 
+/// Where one call's approvals are recorded.
+///
+/// The coding tool service attaches it to every call it passes inward.
+pub(crate) struct ApprovalLog {
+    emitter:  SessionBoundEmitter,
+    redactor: Arc<dyn Redactor>,
+}
+
+impl ApprovalLog {
+    pub(crate) fn new(emitter: SessionBoundEmitter, redactor: Arc<dyn Redactor>) -> Self {
+        Self { emitter, redactor }
+    }
+
+    /// Records that `request` is about to be put to the approval service.
+    async fn requested(&self, request: &ToolCallRequest) -> StdResult<(), ToolSystemError> {
+        self.record(CodingEvent::ToolApprovalRequested {
+            tool_name:    request.call().name.clone(),
+            tool_call_id: request.call().id.clone(),
+            category:     gate_category(request.descriptor()),
+        })
+        .await
+    }
+
+    /// Records how the approval of `request` ended.
+    async fn resolved(
+        &self,
+        request: &ToolCallRequest,
+        outcome: &ToolApprovalOutcome,
+    ) -> StdResult<(), ToolSystemError> {
+        let mut outcome = outcome.clone();
+        match &mut outcome {
+            ToolApprovalOutcome::Denied { reason: text }
+            | ToolApprovalOutcome::Failed { message: text } => {
+                *text = self.redactor.redact(text).into_owned();
+            }
+            ToolApprovalOutcome::Allowed | ToolApprovalOutcome::Cancelled => {}
+        }
+        self.record(CodingEvent::ToolApprovalResolved {
+            tool_name: request.call().name.clone(),
+            tool_call_id: request.call().id.clone(),
+            outcome,
+        })
+        .await
+    }
+
+    /// Publishes one event and waits for the event sink to accept it.
+    async fn record(&self, event: CodingEvent) -> StdResult<(), ToolSystemError> {
+        self.emitter.emit(event);
+        self.emitter.flush().await.map(drop).map_err(|failure| {
+            ToolSystemError::with_source(
+                "the tool approval could not be recorded",
+                failure.into_runtime_error(),
+            )
+        })
+    }
+}
+
+/// Puts one call to the approval service, recording the request before the
+/// service sees it and the outcome before the caller can act on it.
+async fn ask(
+    approval: &dyn ToolApprovalService,
+    request: &ToolCallRequest,
+) -> StdResult<ToolApprovalOutcome, ToolSystemError> {
+    let log = request.extensions().get::<ApprovalLog>();
+    if let Some(log) = log {
+        log.requested(request).await?;
+    }
+    let cancelled = || request.cancellation().is_cancelled();
+    let outcome = if cancelled() {
+        ToolApprovalOutcome::Cancelled
+    } else {
+        match approval.approve(request).await {
+            // A service answers a cancelled call with whatever it has, an
+            // error included, so its answer is nobody's decision.
+            _ if cancelled() => ToolApprovalOutcome::Cancelled,
+            Ok(ApprovalDecision::Allow) => ToolApprovalOutcome::Allowed,
+            Ok(ApprovalDecision::Deny { reason }) => ToolApprovalOutcome::Denied { reason },
+            Err(error) => {
+                if let Some(log) = log {
+                    let failed = ToolApprovalOutcome::Failed {
+                        message: error.message().to_owned(),
+                    };
+                    // The prompt ends with the service's error either way.
+                    let _ = log.resolved(request, &failed).await;
+                }
+                return Err(error);
+            }
+        }
+    };
+    if let Some(log) = log {
+        log.resolved(request, &outcome).await?;
+    }
+    Ok(outcome)
+}
+
 /// A permission layer that governs both discovery and invocation.
+///
+/// Inside a coding agent or a [`ToolRunner`](crate::tools::ToolRunner), each
+/// approval it asks for is on the event stream as a
+/// [`ToolApprovalRequested`](CodingEvent::ToolApprovalRequested) and a
+/// [`ToolApprovalResolved`](CodingEvent::ToolApprovalResolved). A tool system
+/// built directly on `pebble-agent` has no coding event stream, so approvals
+/// there are not recorded.
 pub struct PermissionMiddleware {
     policy:   Arc<dyn ToolPermissionPolicy>,
     approval: Option<Arc<dyn ToolApprovalService>>,
@@ -134,11 +248,15 @@ impl ToolMiddleware for PermissionMiddleware {
                         ),
                     ));
                 };
-                match approval.approve(&request).await? {
-                    ApprovalDecision::Allow => next.run(request).await,
-                    ApprovalDecision::Deny { reason } => {
+                match ask(approval.as_ref(), &request).await? {
+                    // The call can be cancelled while its approval is recorded.
+                    ToolApprovalOutcome::Allowed if !request.cancellation().is_cancelled() => {
+                        next.run(request).await
+                    }
+                    ToolApprovalOutcome::Denied { reason } => {
                         Ok(ToolOutcome::failure(ToolErrorKind::Denied, reason))
                     }
+                    _ => Ok(ToolOutcome::failure(ToolErrorKind::Cancelled, "Cancelled")),
                 }
             }
         }
