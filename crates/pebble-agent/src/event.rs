@@ -112,6 +112,17 @@ pub enum AgentEvent {
         /// content.
         metadata:     ToolOutputMetadata,
     },
+    /// A tool call was left to something outside this process and has no
+    /// result yet.
+    ///
+    /// `ToolCompleted` follows when an answer arrives, which can be in a later
+    /// call on another agent built from the same conversation.
+    ToolPending {
+        /// The call that waits for its result.
+        call:     ToolCall,
+        /// Observer-only details, such as what a person is being asked.
+        metadata: ToolOutputMetadata,
+    },
     /// A round was interrupted so queued steering can be applied.
     TurnInterrupted {
         /// The session-wide interrupt generation, counted from one.
@@ -128,6 +139,11 @@ pub enum AgentEvent {
     PromptCompleted {
         /// The final response.
         response: Response,
+    },
+    /// The prompt returned without an answer because tool calls are pending.
+    PromptPending {
+        /// The calls that wait for a result, in the order the model made them.
+        calls: Vec<ToolCall>,
     },
     /// The active prompt was aborted.
     PromptAborted,

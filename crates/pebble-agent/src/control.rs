@@ -107,7 +107,7 @@ impl Control {
         (cancel, steering)
     }
 
-    /// The token that interrupts the round in progress.
+    /// The token of the round in progress, which starts with the prompt.
     pub(crate) fn round_cancel(&self) -> CancellationToken {
         self.state
             .lock()
