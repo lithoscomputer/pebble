@@ -19,7 +19,12 @@ pub trait ConversationProjection: Send + Sync {
     /// A complete assistant response was committed.
     fn assistant_message_committed(&self, _response: &Response) {}
 
-    /// One ordered tool round was committed.
+    /// Results of one tool round were committed, in the order of `calls`.
+    ///
+    /// `calls` and `results` have the same length. A round with
+    /// [pending](crate::ToolOutcome::Pending) calls is committed in parts:
+    /// each part holds the calls answered by then, and a part with none is not
+    /// reported.
     fn tool_results_committed(
         &self,
         _calls: &[ToolCall],

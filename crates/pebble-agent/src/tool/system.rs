@@ -20,6 +20,9 @@ use crate::validation::validate_tool_arguments;
 /// What a call that never ran, or was cancelled while it ran, is told.
 pub(crate) const CANCELLED: &str = "Cancelled";
 
+/// What a pending call is told where nothing can answer it later.
+const PENDING_UNSUPPORTED: &str = "the tool left its result pending, which is not supported here";
+
 /// A stable tool identity that does not depend on its model-visible name.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ToolId(String);
@@ -65,6 +68,10 @@ pub enum ToolScheduling {
     #[default]
     Concurrent,
     /// The entire round runs in model order when it contains this tool.
+    ///
+    /// A call that is left [pending](ToolOutcome::Pending) does not hold back
+    /// the calls after it. A tool whose peers must not run before its answer
+    /// is an [`ExclusiveRound`](Self::ExclusiveRound) tool.
     Sequential,
     /// The call must be the only call executed from its round.
     ExclusiveRound,
@@ -354,6 +361,17 @@ pub enum ToolOutcome {
         /// Observer-only information retained even when the call fails.
         metadata:     Box<ToolOutputMetadata>,
     },
+    /// The call has no result yet: something outside this process holds it.
+    ///
+    /// A device that runs the tool, or a person who was asked, answers later.
+    /// The round's other calls still run. The prompt then returns with this
+    /// call in [`PromptOutcome::pending_calls`](crate::PromptOutcome::pending_calls),
+    /// and [`Agent::resume_prompt`](crate::Agent::resume_prompt) takes the
+    /// answer.
+    Pending {
+        /// Observer-only information, such as what a person is being asked.
+        metadata: Box<ToolOutputMetadata>,
+    },
 }
 
 impl ToolOutcome {
@@ -377,13 +395,24 @@ impl ToolOutcome {
         }
     }
 
+    /// A call that something outside this process will answer later.
+    #[must_use]
+    pub fn pending() -> Self {
+        Self::Pending {
+            metadata: Box::default(),
+        }
+    }
+
     /// Attaches the byte counts observed while producing this outcome.
+    ///
+    /// A pending call has produced no output, so it keeps no counts.
     #[must_use]
     pub const fn with_output_stats(mut self, stats: ToolOutputStats) -> Self {
         match &mut self {
             Self::Success { output_stats, .. } | Self::Failure { output_stats, .. } => {
                 *output_stats = Some(stats);
             }
+            Self::Pending { .. } => {}
         }
         self
     }
@@ -395,14 +424,15 @@ impl ToolOutcome {
             Self::Success { output_stats, .. } | Self::Failure { output_stats, .. } => {
                 *output_stats
             }
+            Self::Pending { .. } => None,
         }
     }
 
-    /// Why this call failed, or `None` when it succeeded.
+    /// Why this call failed, or `None` when it succeeded or is pending.
     #[must_use]
     pub const fn error_kind(&self) -> Option<ToolErrorKind> {
         match self {
-            Self::Success { .. } => None,
+            Self::Success { .. } | Self::Pending { .. } => None,
             Self::Failure { kind, .. } => Some(*kind),
         }
     }
@@ -412,21 +442,25 @@ impl ToolOutcome {
     pub fn metadata(&self) -> &ToolOutputMetadata {
         match self {
             Self::Success { output, .. } => output.metadata(),
-            Self::Failure { metadata, .. } => metadata,
+            Self::Failure { metadata, .. } | Self::Pending { metadata } => metadata,
         }
     }
 
-    /// Replaces observer-only information on either a success or a failure.
+    /// Replaces observer-only information on any outcome.
     #[must_use]
     pub fn with_metadata(mut self, value: ToolOutputMetadata) -> Self {
         match &mut self {
             Self::Success { output, .. } => *output.metadata = value,
-            Self::Failure { metadata, .. } => **metadata = value,
+            Self::Failure { metadata, .. } | Self::Pending { metadata } => **metadata = value,
         }
         self
     }
 
     /// Converts the logical outcome to the provider-neutral call result.
+    ///
+    /// A pending call has no result to convert. A caller that cannot leave a
+    /// call open gets an error result that says so, which keeps the call
+    /// answered. The agent loop never converts a pending outcome.
     #[must_use]
     pub fn into_result(self, call: &ToolCall) -> ToolResult {
         match self {
@@ -450,7 +484,61 @@ impl ToolOutcome {
                 content:      vec![ContentPart::Text { text: message }],
                 is_error:     true,
             },
+            Self::Pending { .. } => {
+                Self::failure(ToolErrorKind::Execution, PENDING_UNSUPPORTED).into_result(call)
+            }
         }
+    }
+}
+
+/// How one pending call goes on when its prompt resumes.
+///
+/// [`Agent::resume_prompt`](crate::Agent::resume_prompt) takes these.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolAnswer {
+    tool_call_id: String,
+    kind:         ToolAnswerKind,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ToolAnswerKind {
+    Outcome(ToolOutcome),
+    Run,
+}
+
+impl ToolAnswer {
+    /// Answers the call with the outcome it reached outside this process.
+    ///
+    /// The outcome does not pass through tool middleware.
+    #[must_use]
+    pub fn outcome(tool_call_id: impl Into<String>, outcome: ToolOutcome) -> Self {
+        Self {
+            tool_call_id: tool_call_id.into(),
+            kind:         ToolAnswerKind::Outcome(outcome),
+        }
+    }
+
+    /// Runs the call in this process, as when a person has allowed it.
+    ///
+    /// The call goes through tool discovery and middleware again. The
+    /// middleware that left it pending must recognize the call and let it
+    /// through, or the call is pending once more.
+    #[must_use]
+    pub fn run(tool_call_id: impl Into<String>) -> Self {
+        Self {
+            tool_call_id: tool_call_id.into(),
+            kind:         ToolAnswerKind::Run,
+        }
+    }
+
+    /// The provider's identifier of the call this answers.
+    #[must_use]
+    pub fn tool_call_id(&self) -> &str {
+        &self.tool_call_id
+    }
+
+    pub(crate) fn into_parts(self) -> (String, ToolAnswerKind) {
+        (self.tool_call_id, self.kind)
     }
 }
 

@@ -16,10 +16,10 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 pub use self::output::{ToolArtifact, ToolOutputMetadata};
-pub(crate) use self::system::CANCELLED;
+pub(crate) use self::system::{CANCELLED, ToolAnswerKind};
 pub use self::system::{
-    ToolCallNext, ToolCallRequest, ToolCatalog, ToolDescriptor, ToolDiscoveryNext, ToolId,
-    ToolIdError, ToolMiddleware, ToolOutcome, ToolScheduling, ToolService, ToolSystem,
+    ToolAnswer, ToolCallNext, ToolCallRequest, ToolCatalog, ToolDescriptor, ToolDiscoveryNext,
+    ToolId, ToolIdError, ToolMiddleware, ToolOutcome, ToolScheduling, ToolService, ToolSystem,
     ToolSystemError,
 };
 use crate::SessionScope;

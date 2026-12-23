@@ -130,6 +130,55 @@ async fn rich_content_reaches_the_model_and_details_reach_middleware_and_durable
     );
 }
 
+struct LeavePending;
+
+#[async_trait]
+impl ToolMiddleware for LeavePending {
+    async fn call(
+        &self,
+        _: ToolCallRequest,
+        _: ToolCallNext<'_>,
+    ) -> Result<ToolOutcome, ToolSystemError> {
+        Ok(ToolOutcome::pending())
+    }
+}
+
+#[tokio::test]
+async fn a_pending_outcome_fails_the_call_because_a_coding_agent_waits_in_place() {
+    let (client, provider) = scripted_client(vec![
+        ScriptedCall::response(tool_call_response(
+            "read_file",
+            "call-1",
+            json!({"file_path":"a"}),
+        )),
+        ScriptedCall::response(text_response("done")),
+    ]);
+    let mut agent = CodingAgent::builder(client, Arc::new(MockEnvironment::linux()))
+        .model("test/model")
+        .tool_middleware(Arc::new(LeavePending))
+        .build()
+        .await
+        .expect("builds");
+
+    let output = agent.prompt("read it").await.result.expect("answers");
+
+    assert_eq!(output.text.as_deref(), Some("done"));
+    let requests = provider.requests();
+    let answered = requests[1]
+        .messages()
+        .iter()
+        .flat_map(LlmMessage::content)
+        .any(|part| {
+            matches!(part, ContentPart::ToolResult(result)
+                if result.tool_call_id == "call-1" && result.is_error)
+        });
+    assert!(answered, "the call has an error result: {requests:?}");
+    agent
+        .shutdown(ShutdownReason::Completed)
+        .await
+        .expect("shutdown");
+}
+
 struct AddContext(AtomicUsize);
 
 #[async_trait]

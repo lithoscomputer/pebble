@@ -1,0 +1,640 @@
+//! Prompts that return while a tool call is held outside the process.
+
+use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use futures_util::stream;
+use lithos_llm::catalog::{ModelId, ProviderId};
+use lithos_llm::middleware::CallContext;
+use lithos_llm::types::{
+    ContentPart, Error as LlmError, Message, Request, Response, ResponseStream, Role, StreamEvent,
+    ToolCall, ToolResult,
+};
+use pebble_agent::{
+    Agent, AgentBuilder, AgentConfig, AgentControlHandle, AgentError, AgentEvent, AgentState,
+    ConversationProjection, ModelService, Tool, ToolAnswer, ToolCallNext, ToolCallRequest,
+    ToolCatalog, ToolDiscoveryNext, ToolErrorKind, ToolMiddleware, ToolOutcome, ToolOutputMetadata,
+    ToolSystemError, TurnContext,
+};
+use serde_json::json;
+use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
+
+type Requests = Arc<Mutex<Vec<Request>>>;
+
+/// Answers from a script and refuses a request whose calls lack results, as a
+/// provider does.
+struct ScriptedModel {
+    responses: Mutex<VecDeque<Response>>,
+    requests:  Requests,
+}
+
+#[async_trait]
+impl ModelService for ScriptedModel {
+    async fn stream(
+        &self,
+        request: Request,
+        _context: CallContext,
+    ) -> Result<ResponseStream, LlmError> {
+        assert_paired(request.messages());
+        self.requests.lock().expect("healthy lock").push(request);
+        let response = self
+            .responses
+            .lock()
+            .expect("healthy lock")
+            .pop_front()
+            .expect("the script has another response");
+        Ok(ResponseStream::new(stream::iter([Ok(
+            StreamEvent::Ended {
+                response: Box::new(response),
+            },
+        )])))
+    }
+}
+
+/// Checks that every call has exactly one result before the next turn.
+fn assert_paired(messages: &[Message]) {
+    let mut open = HashSet::new();
+    for message in messages {
+        assert!(
+            open.is_empty() || message.role() == Role::Tool,
+            "calls {open:?} have no result: {messages:?}"
+        );
+        for part in message.content() {
+            match part {
+                ContentPart::ToolCall(call) => assert!(open.insert(call.id.clone())),
+                ContentPart::ToolResult(result) => {
+                    assert!(open.remove(&result.tool_call_id), "{result:?}");
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(open.is_empty(), "calls {open:?} have no result");
+}
+
+fn response(content: Vec<ContentPart>) -> Response {
+    Response::new(ProviderId::new("test"), ModelId::new("model"), content)
+}
+
+fn answer(text: &str) -> Response {
+    response(vec![ContentPart::Text {
+        text: text.to_owned(),
+    }])
+}
+
+/// A turn that calls the named tools with the ids `call_0`, `call_1`, ...
+fn asks_for(names: &[&str]) -> Response {
+    response(
+        names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                ContentPart::ToolCall(ToolCall::function(
+                    format!("call_{index}"),
+                    *name,
+                    json!({}),
+                ))
+            })
+            .collect(),
+    )
+}
+
+/// Leaves every call to `device` pending until `open` is set.
+struct Gate {
+    open: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl ToolMiddleware for Gate {
+    async fn call(
+        &self,
+        request: ToolCallRequest,
+        next: ToolCallNext<'_>,
+    ) -> Result<ToolOutcome, ToolSystemError> {
+        if request.call().name == "device" && !self.open.load(Ordering::SeqCst) {
+            return Ok(ToolOutcome::pending().with_metadata(ToolOutputMetadata {
+                details:   Some(json!({"ask": "Use the device?"})),
+                artifacts: Vec::new(),
+            }));
+        }
+        next.run(request).await
+    }
+}
+
+/// A tool that counts its runs.
+fn counting(name: &str, runs: &Arc<AtomicUsize>) -> Tool {
+    let runs = Arc::clone(runs);
+    Tool::function(name, name, json!({}), move |context, _arguments| {
+        runs.fetch_add(1, Ordering::SeqCst);
+        let output = format!("{} ran", context.tool_name());
+        async move { Ok(output.into()) }
+    })
+    .expect("the tool is valid")
+}
+
+/// What one test drives: the script's requests, the gate, and the tool runs.
+struct Fixture {
+    requests: Requests,
+    open:     Arc<AtomicBool>,
+    device:   Arc<AtomicUsize>,
+    local:    Arc<AtomicUsize>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        Self {
+            requests: Requests::default(),
+            open:     Arc::default(),
+            device:   Arc::default(),
+            local:    Arc::default(),
+        }
+    }
+
+    fn builder(&self, script: impl IntoIterator<Item = Response>) -> AgentBuilder {
+        let model = ScriptedModel {
+            responses: Mutex::new(script.into_iter().collect()),
+            requests:  Arc::clone(&self.requests),
+        };
+        Agent::builder(model, "test/model")
+            .tools([
+                counting("device", &self.device),
+                counting("local", &self.local),
+            ])
+            .tool_middleware(Arc::new(Gate {
+                open: Arc::clone(&self.open),
+            }))
+    }
+
+    fn agent(&self, script: impl IntoIterator<Item = Response>) -> Agent {
+        self.builder(script).build().expect("the agent builds")
+    }
+
+    fn request_count(&self) -> usize {
+        self.requests.lock().expect("healthy lock").len()
+    }
+}
+
+fn ids(calls: &[ToolCall]) -> Vec<&str> {
+    calls.iter().map(|call| call.id.as_str()).collect()
+}
+
+/// Each committed result as `(call id, text, is_error)`, in history order.
+fn results(messages: &[Message]) -> Vec<(String, String, bool)> {
+    messages
+        .iter()
+        .flat_map(Message::content)
+        .filter_map(|part| match part {
+            ContentPart::ToolResult(result) => {
+                let text = result
+                    .content
+                    .iter()
+                    .filter_map(|part| match part {
+                        ContentPart::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                Some((result.tool_call_id.clone(), text, result.is_error))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn result(id: &str, text: &str, is_error: bool) -> (String, String, bool) {
+    (id.to_owned(), text.to_owned(), is_error)
+}
+
+fn drained(receiver: &mut broadcast::Receiver<AgentEvent>) -> Vec<AgentEvent> {
+    let mut events = Vec::new();
+    while let Ok(event) = receiver.try_recv() {
+        events.push(event);
+    }
+    events
+}
+
+#[tokio::test]
+async fn a_prompt_returns_with_a_pending_call_and_another_agent_resumes_it() {
+    let fixture = Fixture::new();
+    let mut first = fixture.agent([asks_for(&["device", "local"])]);
+    let mut events = first.subscribe();
+
+    let outcome = first.prompt("work").await.expect("the prompt returns");
+
+    assert_eq!(ids(outcome.pending_calls()), ["call_0"]);
+    assert_eq!(outcome.response(), None);
+    assert_eq!((outcome.turn_count(), outcome.tool_call_count()), (1, 2));
+    assert_eq!(first.state(), AgentState::Idle);
+    assert_eq!(results(first.messages()), [result(
+        "call_1",
+        "local ran",
+        false
+    )]);
+    let events = drained(&mut events);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::ToolPending { call, metadata }
+            if call.id == "call_0" && metadata.details == Some(json!({"ask": "Use the device?"}))
+    )));
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::PromptPending { calls }) if ids(calls) == ["call_0"]
+    ));
+
+    // Only the messages cross to the second agent.
+    let mut second = fixture
+        .builder([answer("done")])
+        .messages(first.messages().to_vec())
+        .build()
+        .expect("the agent builds");
+    assert_eq!(ids(&second.pending_calls()), ["call_0"]);
+    for refused in [second.prompt("more").await, second.continue_prompt().await] {
+        assert!(
+            matches!(
+                &refused,
+                Err(AgentError::ToolCallsPending { tool_call_ids }) if *tool_call_ids == ["call_0"]
+            ),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(second.messages(), first.messages(), "nothing was committed");
+
+    let from_device = || ToolAnswer::outcome("call_0", ToolOutcome::success("photo".into()));
+    let outcome = second
+        .resume_prompt([from_device()])
+        .await
+        .expect("the prompt resumes");
+
+    assert_eq!(outcome.text(), "done");
+    assert!(outcome.pending_calls().is_empty());
+    assert!(second.pending_calls().is_empty());
+    assert_eq!(results(second.messages()), [
+        result("call_1", "local ran", false),
+        result("call_0", "photo", false),
+    ]);
+    assert_eq!(
+        fixture.local.load(Ordering::SeqCst),
+        1,
+        "it is not run again"
+    );
+    assert_eq!(fixture.device.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.request_count(), 2);
+
+    let repeated = second.resume_prompt([from_device()]).await;
+    assert!(
+        matches!(&repeated, Err(AgentError::ToolCallNotPending { tool_call_id }) if tool_call_id == "call_0"),
+        "{repeated:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_model_is_not_asked_until_every_pending_call_is_answered() {
+    let fixture = Fixture::new();
+    let mut agent = fixture.agent([asks_for(&["device", "device"]), answer("done")]);
+
+    let outcome = agent.prompt("work").await.expect("the prompt returns");
+    assert_eq!(ids(outcome.pending_calls()), ["call_0", "call_1"]);
+    assert_eq!(
+        agent.messages().len(),
+        2,
+        "a round without results adds no message"
+    );
+
+    // One wrong answer refuses the good one beside it.
+    let mixed = agent
+        .resume_prompt([
+            ToolAnswer::outcome("call_1", ToolOutcome::success("second".into())),
+            ToolAnswer::run("call_9"),
+        ])
+        .await;
+    assert!(matches!(mixed, Err(AgentError::ToolCallNotPending { .. })));
+    assert_eq!(agent.messages().len(), 2);
+
+    let outcome = agent
+        .resume_prompt([ToolAnswer::outcome(
+            "call_1",
+            ToolOutcome::success("second".into()),
+        )])
+        .await
+        .expect("a partial answer is accepted");
+    assert_eq!(ids(outcome.pending_calls()), ["call_0"]);
+    assert_eq!(fixture.request_count(), 1);
+
+    let outcome = agent
+        .resume_prompt([ToolAnswer::outcome(
+            "call_0",
+            ToolOutcome::failure(ToolErrorKind::Denied, "no"),
+        )])
+        .await
+        .expect("the prompt resumes");
+    assert_eq!(outcome.text(), "done");
+    assert_eq!(results(agent.messages()), [
+        result("call_1", "second", false),
+        result("call_0", "no", true),
+    ]);
+}
+
+#[tokio::test]
+async fn an_allowed_call_runs_through_middleware_on_resume() {
+    let fixture = Fixture::new();
+    let mut agent = fixture.agent([asks_for(&["device", "local"]), answer("done")]);
+    agent.prompt("work").await.expect("the prompt returns");
+
+    let outcome = agent
+        .resume_prompt([ToolAnswer::run("call_0")])
+        .await
+        .expect("the prompt returns");
+    assert_eq!(
+        ids(outcome.pending_calls()),
+        ["call_0"],
+        "the gate still holds it"
+    );
+    assert_eq!(fixture.device.load(Ordering::SeqCst), 0);
+
+    fixture.open.store(true, Ordering::SeqCst);
+    let outcome = agent
+        .resume_prompt([ToolAnswer::run("call_0")])
+        .await
+        .expect("the prompt resumes");
+
+    assert_eq!(outcome.text(), "done");
+    assert_eq!(fixture.device.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.local.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn steering_queued_while_a_call_is_pending_follows_its_result() {
+    let fixture = Fixture::new();
+    let mut agent = fixture.agent([asks_for(&["device"]), answer("steered")]);
+    agent.prompt("work").await.expect("the prompt returns");
+
+    assert!(agent.steer("never mind"));
+    agent
+        .resume_prompt([ToolAnswer::outcome(
+            "call_0",
+            ToolOutcome::failure(ToolErrorKind::Cancelled, "skipped"),
+        )])
+        .await
+        .expect("the prompt resumes");
+
+    let roles: Vec<Role> = agent.messages().iter().map(Message::role).collect();
+    assert_eq!(roles, [
+        Role::User,
+        Role::Assistant,
+        Role::Tool,
+        Role::User,
+        Role::Assistant
+    ]);
+}
+
+/// Ends the round from inside a tool that runs beside the pending call.
+fn agent_that_ends_its_round(
+    fixture: &Fixture,
+    script: impl IntoIterator<Item = Response>,
+    end: impl Fn(&AgentControlHandle) + Send + Sync + 'static,
+) -> Agent {
+    let control = AgentControlHandle::detached();
+    let handle = control.clone();
+    let ending = Tool::function(
+        "ending",
+        "ending",
+        json!({}),
+        move |_context, _arguments| {
+            end(&handle);
+            async { Ok("ended".into()) }
+        },
+    )
+    .expect("the tool is valid");
+    fixture
+        .builder(script)
+        .tools([ending])
+        .control_handle(control)
+        .build()
+        .expect("the agent builds")
+}
+
+#[tokio::test]
+async fn a_steer_during_the_round_cancels_its_pending_calls() {
+    let fixture = Fixture::new();
+    let mut agent = agent_that_ends_its_round(
+        &fixture,
+        [asks_for(&["device", "ending"]), answer("steered")],
+        |control| assert!(control.steer("instead")),
+    );
+    let mut events = agent.subscribe();
+
+    let outcome = agent.prompt("work").await.expect("the prompt completes");
+
+    assert_eq!(outcome.text(), "steered");
+    assert_eq!(
+        results(agent.messages())[0],
+        result("call_0", "Cancelled", true)
+    );
+    assert!(drained(&mut events).iter().any(|event| matches!(
+        event,
+        AgentEvent::ToolCompleted { result, error_kind: Some(ToolErrorKind::Cancelled), .. }
+            if result.tool_call_id == "call_0"
+    )));
+}
+
+#[tokio::test]
+async fn an_abort_leaves_no_call_pending() {
+    let fixture = Fixture::new();
+    let mut agent = agent_that_ends_its_round(
+        &fixture,
+        [asks_for(&["device", "ending"]), answer("next")],
+        |control| assert!(control.abort()),
+    );
+
+    let aborted = agent.prompt("work").await;
+
+    assert!(matches!(aborted, Err(AgentError::Aborted)), "{aborted:?}");
+    assert_paired(agent.messages());
+    agent
+        .prompt("again")
+        .await
+        .expect("the agent stays reusable");
+}
+
+#[tokio::test]
+async fn a_cancelled_resume_keeps_the_answers_it_was_given() {
+    let fixture = Fixture::new();
+    let mut agent = fixture.agent([asks_for(&["device", "device", "device"])]);
+    agent.prompt("work").await.expect("the prompt returns");
+    fixture.open.store(true, Ordering::SeqCst);
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+
+    let aborted = agent
+        .resume_prompt_with_cancellation(
+            [
+                ToolAnswer::outcome("call_1", ToolOutcome::success("arrived".into())),
+                ToolAnswer::run("call_2"),
+            ],
+            &cancel,
+        )
+        .await;
+
+    assert!(matches!(aborted, Err(AgentError::Aborted)), "{aborted:?}");
+    assert_eq!(results(agent.messages()), [
+        result("call_0", "Cancelled", true),
+        result("call_1", "arrived", false),
+        result("call_2", "Cancelled", true),
+    ]);
+    assert_eq!(fixture.device.load(Ordering::SeqCst), 0);
+}
+
+/// Fails one part of the tool system once it is armed.
+struct Failing {
+    discovery: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl ToolMiddleware for Failing {
+    async fn discover(
+        &self,
+        context: TurnContext<'_>,
+        next: ToolDiscoveryNext<'_>,
+    ) -> Result<ToolCatalog, ToolSystemError> {
+        if self.discovery.load(Ordering::SeqCst) {
+            return Err(ToolSystemError::new("discovery is down"));
+        }
+        next.run(context).await
+    }
+
+    async fn call(
+        &self,
+        request: ToolCallRequest,
+        next: ToolCallNext<'_>,
+    ) -> Result<ToolOutcome, ToolSystemError> {
+        if request.call().name == "local" {
+            return Err(ToolSystemError::new("policy is down"));
+        }
+        next.run(request).await
+    }
+}
+
+#[tokio::test]
+async fn a_tool_system_failure_strands_no_call() {
+    let fixture = Fixture::new();
+    let discovery = Arc::new(AtomicBool::new(false));
+    let mut agent = fixture
+        .builder([asks_for(&["device"]), asks_for(&["device", "local"])])
+        .tool_middleware(Arc::new(Failing {
+            discovery: Arc::clone(&discovery),
+        }))
+        .build()
+        .expect("the agent builds");
+    agent.prompt("work").await.expect("the prompt returns");
+
+    // Nothing ran, so the call can still be answered.
+    discovery.store(true, Ordering::SeqCst);
+    let failed = agent.resume_prompt([ToolAnswer::run("call_0")]).await;
+    assert!(matches!(failed, Err(AgentError::ToolSystem { .. })));
+    assert_eq!(ids(&agent.pending_calls()), ["call_0"]);
+
+    // A failure in a round that ran ends the prompt with every call answered.
+    discovery.store(false, Ordering::SeqCst);
+    let failed = agent
+        .resume_prompt([ToolAnswer::outcome(
+            "call_0",
+            ToolOutcome::success("photo".into()),
+        )])
+        .await;
+    assert!(matches!(failed, Err(AgentError::ToolSystem { .. })));
+    assert!(agent.pending_calls().is_empty());
+    assert_paired(agent.messages());
+}
+
+#[tokio::test]
+async fn a_resumed_prompt_keeps_the_round_budget_it_has_left() {
+    let photo = || ToolAnswer::outcome("call_0", ToolOutcome::success("photo".into()));
+    let script = || [asks_for(&["device"]), asks_for(&["local"])];
+    let limited = |fixture: &Fixture, limit| {
+        fixture.builder(script()).config(AgentConfig {
+            max_tool_rounds: Some(limit),
+            ..AgentConfig::default()
+        })
+    };
+    let fixture = Fixture::new();
+    let mut agent = limited(&fixture, 1).build().expect("the agent builds");
+    let outcome = agent.prompt("work").await.expect("the prompt returns");
+    assert_eq!(outcome.tool_round_count(), 1);
+
+    let exhausted = agent.resume_prompt([photo()]).await;
+
+    assert!(
+        matches!(exhausted, Err(AgentError::ToolRoundsExhausted { limit: 1 })),
+        "{exhausted:?}"
+    );
+    assert_eq!(fixture.local.load(Ordering::SeqCst), 0);
+
+    // One more round fits, and the counts cover the prompt from its start.
+    let fixture = Fixture::new();
+    let mut agent = fixture.agent([
+        asks_for(&["device"]),
+        asks_for(&["local"]),
+        answer("done"),
+        answer("next"),
+    ]);
+    agent.prompt("work").await.expect("the prompt returns");
+    let outcome = agent
+        .resume_prompt([photo()])
+        .await
+        .expect("the prompt resumes");
+    assert_eq!(
+        (
+            outcome.turn_count(),
+            outcome.tool_call_count(),
+            outcome.tool_round_count()
+        ),
+        (3, 2, 2)
+    );
+    let next = agent.prompt("next").await.expect("the prompt completes");
+    assert_eq!((next.turn_count(), next.tool_round_count()), (1, 0));
+}
+
+struct RecordingCommits(Arc<Mutex<Vec<Vec<String>>>>);
+
+impl ConversationProjection for RecordingCommits {
+    fn tool_results_committed(&self, calls: &[ToolCall], results: &[ToolResult], _cancelled: bool) {
+        assert_eq!(
+            ids(calls),
+            results
+                .iter()
+                .map(|result| result.tool_call_id.as_str())
+                .collect::<Vec<_>>()
+        );
+        self.0
+            .lock()
+            .expect("healthy lock")
+            .push(calls.iter().map(|call| call.id.clone()).collect());
+    }
+}
+
+#[tokio::test]
+async fn a_projection_sees_each_part_of_the_round_with_its_own_calls() {
+    let fixture = Fixture::new();
+    let commits = Arc::new(Mutex::new(Vec::new()));
+    let mut agent = fixture
+        .builder([asks_for(&["device", "local", "device"]), answer("done")])
+        .conversation_projection(Arc::new(RecordingCommits(Arc::clone(&commits))))
+        .build()
+        .expect("the agent builds");
+
+    agent.prompt("work").await.expect("the prompt returns");
+    agent
+        .resume_prompt([
+            ToolAnswer::outcome("call_2", ToolOutcome::success("two".into())),
+            ToolAnswer::outcome("call_0", ToolOutcome::success("zero".into())),
+        ])
+        .await
+        .expect("the prompt resumes");
+
+    assert_eq!(*commits.lock().expect("healthy lock"), [
+        vec!["call_1".to_owned()],
+        vec!["call_0".to_owned(), "call_2".to_owned()],
+    ]);
+}

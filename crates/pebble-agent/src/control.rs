@@ -101,6 +101,15 @@ impl Control {
         (cancel, steering)
     }
 
+    /// The token of the round in progress, which starts with the prompt.
+    pub(crate) fn round_cancel(&self) -> CancellationToken {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .round_cancel
+            .clone()
+    }
+
     pub(crate) fn pop_follow_up(&self) -> Option<UserMessage> {
         self.state
             .lock()
