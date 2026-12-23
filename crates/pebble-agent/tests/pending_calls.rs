@@ -12,13 +12,13 @@ use lithos_llm::catalog::{ModelId, ProviderId};
 use lithos_llm::middleware::CallContext;
 use lithos_llm::types::{
     ContentPart, Error as LlmError, Message, Request, Response, ResponseStream, Role, StreamEvent,
-    ToolCall, ToolResult,
+    ToolCall, ToolChoice, ToolResult,
 };
 use pebble_agent::{
     Agent, AgentBuilder, AgentConfig, AgentControlHandle, AgentError, AgentEvent, AgentState,
-    ConversationProjection, ModelService, Tool, ToolAnswer, ToolCallNext, ToolCallRequest,
-    ToolCatalog, ToolDiscoveryNext, ToolErrorKind, ToolMiddleware, ToolOutcome, ToolOutputMetadata,
-    ToolScheduling, ToolSystemError, TurnContext,
+    ConversationProjection, ModelService, PromptLimit, Tool, ToolAnswer, ToolCallNext,
+    ToolCallRequest, ToolCatalog, ToolDiscoveryNext, ToolErrorKind, ToolMiddleware, ToolOutcome,
+    ToolOutputMetadata, ToolScheduling, ToolSystemError, TurnContext,
 };
 use serde_json::json;
 use tokio::sync::broadcast;
@@ -185,6 +185,11 @@ impl Fixture {
 
     fn request_count(&self) -> usize {
         self.requests.lock().expect("healthy lock").len()
+    }
+
+    fn last_tool_choice(&self) -> Option<ToolChoice> {
+        let requests = self.requests.lock().expect("healthy lock");
+        requests.last()?.tool_choice().cloned()
     }
 }
 
@@ -549,26 +554,41 @@ async fn a_tool_system_failure_strands_no_call() {
 }
 
 #[tokio::test]
-async fn a_resumed_prompt_keeps_the_round_budget_it_has_left() {
-    let fixture = Fixture::new();
-    let mut agent = fixture
-        .builder([asks_for(&["device"]), asks_for(&["local"])])
-        .config(AgentConfig {
-            max_tool_rounds: Some(1),
-            ..AgentConfig::default()
-        })
-        .build()
-        .expect("the agent builds");
-    let outcome = agent.prompt("work").await.expect("the prompt returns");
-    assert_eq!(outcome.tool_round_count(), 1);
+async fn a_resumed_prompt_keeps_the_budget_it_has_left() {
+    for (config, limit) in [
+        (
+            AgentConfig {
+                max_tool_rounds: Some(1),
+                ..AgentConfig::default()
+            },
+            PromptLimit::ToolRounds { max: 1 },
+        ),
+        (
+            AgentConfig {
+                max_turns: Some(1),
+                ..AgentConfig::default()
+            },
+            PromptLimit::ModelTurns { max: 1 },
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let mut agent = fixture
+            .builder([asks_for(&["device"]), answer("what I have")])
+            .config(config)
+            .build()
+            .expect("the agent builds");
+        let outcome = agent.prompt("work").await.expect("the prompt returns");
+        assert_eq!((outcome.turn_count(), outcome.tool_round_count()), (1, 1));
 
-    let exhausted = agent.resume_prompt([supplied("call_0", "photo")]).await;
+        let outcome = agent
+            .resume_prompt([supplied("call_0", "photo")])
+            .await
+            .expect("the prompt wraps up");
 
-    assert!(
-        matches!(exhausted, Err(AgentError::ToolRoundsExhausted { limit: 1 })),
-        "{exhausted:?}"
-    );
-    assert_eq!(fixture.local.load(Ordering::SeqCst), 0);
+        assert_eq!(outcome.limit(), Some(limit));
+        assert_eq!(outcome.text(), "what I have");
+        assert_eq!(fixture.last_tool_choice(), Some(ToolChoice::None));
+    }
 
     // One more round fits, and the counts cover the prompt from its start.
     let fixture = Fixture::new();
@@ -758,4 +778,96 @@ async fn a_projection_sees_each_part_of_the_round_with_its_own_calls() {
         vec!["call_1".to_owned()],
         vec!["call_0".to_owned(), "call_2".to_owned()],
     ]);
+}
+
+#[tokio::test]
+async fn an_answer_sent_again_does_not_reach_a_later_call() {
+    let ask = || {
+        response(vec![ContentPart::ToolCall(ToolCall::function(
+            "tool-0",
+            "device",
+            json!({}),
+        ))])
+    };
+    let photo = |id: &str| ToolAnswer::outcome(id, ToolOutcome::success("photo 1".into()));
+    let fixture = Fixture::new();
+    let mut agent = fixture.agent([ask(), ask()]);
+    let first = agent.prompt("work").await.expect("the prompt returns");
+    let first = first.pending_calls()[0].id.clone();
+    agent
+        .resume_prompt([photo(&first)])
+        .await
+        .expect("the prompt returns");
+
+    let mut later = fixture
+        .builder([answer("done")])
+        .messages(agent.messages().to_vec())
+        .build()
+        .expect("the agent builds");
+    let repeated = later.resume_prompt([photo(&first)]).await;
+
+    assert!(
+        matches!(repeated, Err(AgentError::ToolCallNotPending { .. })),
+        "{repeated:?}"
+    );
+    assert_eq!(later.pending_calls().len(), 1);
+}
+
+/// Runs out of time once, as soon as the first results are committed.
+struct OutOfTime {
+    control: AgentControlHandle,
+    fired:   AtomicBool,
+}
+
+impl ConversationProjection for OutOfTime {
+    fn tool_results_committed(&self, _: &[ToolCall], _: &[ToolResult], _: bool) {
+        if !self.fired.swap(true, Ordering::SeqCst) {
+            assert!(self.control.wrap_up(PromptLimit::WallClock));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_limit_reached_as_the_prompt_returns_still_stands_on_resume() {
+    let fixture = Fixture::new();
+    let control = AgentControlHandle::detached();
+    let mut agent = fixture
+        .builder([
+            asks_for(&["local", "device"]),
+            answer("what I have"),
+            answer("next"),
+        ])
+        .control_handle(control.clone())
+        .conversation_projection(Arc::new(OutOfTime {
+            control,
+            fired: AtomicBool::new(false),
+        }))
+        .build()
+        .expect("the agent builds");
+    let mut events = agent.subscribe();
+    let outcome = agent.prompt("work").await.expect("the prompt returns");
+    assert_eq!(ids(outcome.pending_calls()), ["call_1"]);
+
+    let outcome = agent
+        .resume_prompt([supplied("call_1", "photo")])
+        .await
+        .expect("the prompt wraps up");
+
+    assert_eq!(outcome.limit(), Some(PromptLimit::WallClock));
+    assert_eq!(fixture.last_tool_choice(), Some(ToolChoice::None));
+    let announced = drained(&mut events)
+        .iter()
+        .filter(|event| matches!(event, AgentEvent::LimitReached { .. }))
+        .count();
+    assert_eq!(announced, 1);
+    let user_turns = agent
+        .messages()
+        .iter()
+        .filter(|message| message.role() == Role::User)
+        .count();
+    assert_eq!(user_turns, 2, "the input and one request to wrap up");
+
+    // The limit belonged to that prompt.
+    let next = agent.prompt("next").await.expect("the prompt completes");
+    assert_eq!(next.limit(), None);
 }

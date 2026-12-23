@@ -5,6 +5,7 @@ use std::result::Result as StdResult;
 use lithos_llm::types::{Error as LlmError, RequestBuildError};
 use thiserror::Error;
 
+use crate::limit::PromptLimit;
 use crate::tool::{ToolId, ToolSystemError};
 use crate::turn::LifecycleError;
 
@@ -85,15 +86,15 @@ pub enum AgentError {
     /// The current prompt was aborted.
     #[error("the agent prompt was aborted")]
     Aborted,
-    /// The model asked for tools again after the prompt had run every tool
-    /// round its [`AgentConfig::max_tool_rounds`](crate::AgentConfig) allows.
+    /// The prompt reached a limit, and the model gave no wrap-up answer: it
+    /// asked for tools, or its response had no text.
     ///
-    /// The calls of that turn were answered as `Cancelled` without running,
+    /// Any calls of that turn were answered as `Cancelled` without running,
     /// and the conversation is left paired.
-    #[error("the prompt reached its limit of {limit} tool rounds")]
-    ToolRoundsExhausted {
-        /// The configured limit, which is also how many rounds ran.
-        limit: usize,
+    #[error("the prompt reached its {limit}, and the model gave no answer")]
+    NoWrapUpAnswer {
+        /// The limit the prompt reached.
+        limit: PromptLimit,
     },
     /// The request could not be built from the current conversation.
     #[error("building the model request")]

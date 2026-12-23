@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::broadcast;
 
+use crate::limit::PromptLimit;
 use crate::tool::{ToolErrorKind, ToolOutputMetadata, ToolOutputStats};
 
 /// The first model output observed in one stream attempt.
@@ -94,7 +95,7 @@ pub enum AgentEvent {
     },
     /// A tool emitted incremental output for an observer.
     ToolOutputDelta {
-        /// The provider's call identifier.
+        /// The identifier of the call, as in its `ToolStarted` event.
         tool_call_id: String,
         /// The fragment.
         delta:        String,
@@ -127,13 +128,12 @@ pub enum AgentEvent {
         /// The session-wide interrupt generation, counted from one.
         generation: u64,
     },
-    /// The model asked for tools after the prompt had run every tool round
-    /// its budget allows. The calls were answered as `Cancelled` without
-    /// running, and the prompt ends with
-    /// [`AgentError::ToolRoundsExhausted`](crate::AgentError::ToolRoundsExhausted).
-    ToolRoundsExhausted {
-        /// The configured limit, which is also how many rounds ran.
-        limit: usize,
+    /// The prompt reached a limit before the model had answered. The next
+    /// model request is the wrap-up, which rules out tool calls, and nothing
+    /// follows its answer.
+    LimitReached {
+        /// The limit the prompt reached.
+        limit: PromptLimit,
     },
     /// The prompt and all queued follow-up input completed.
     PromptCompleted {

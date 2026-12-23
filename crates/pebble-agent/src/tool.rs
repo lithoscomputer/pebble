@@ -111,7 +111,9 @@ impl ToolContext {
         &self.session
     }
 
-    /// The provider's identifier for this call.
+    /// The identifier of this call, which no other call of this agent has.
+    ///
+    /// It is the provider's own, unless that was empty or already used.
     #[must_use]
     pub fn tool_call_id(&self) -> &str {
         &self.tool_call_id

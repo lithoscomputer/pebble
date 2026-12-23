@@ -104,6 +104,51 @@ expression: render(&every_variant())
     }
   },
   {
+    "ToolApprovalRequested": {
+      "tool_name": "shell",
+      "tool_call_id": "call_1",
+      "category": "shell"
+    }
+  },
+  {
+    "ToolApprovalResolved": {
+      "tool_name": "shell",
+      "tool_call_id": "call_1",
+      "outcome": {
+        "status": "allowed"
+      }
+    }
+  },
+  {
+    "ToolApprovalResolved": {
+      "tool_name": "write_file",
+      "tool_call_id": "call_2",
+      "outcome": {
+        "status": "denied",
+        "reason": "not this file"
+      }
+    }
+  },
+  {
+    "ToolApprovalResolved": {
+      "tool_name": "shell",
+      "tool_call_id": "call_3",
+      "outcome": {
+        "status": "cancelled"
+      }
+    }
+  },
+  {
+    "ToolApprovalResolved": {
+      "tool_name": "shell",
+      "tool_call_id": "call_4",
+      "outcome": {
+        "status": "failed",
+        "message": "the approval channel closed"
+      }
+    }
+  },
+  {
     "ToolCallOutputDelta": {
       "delta": "running 1 test"
     }
@@ -164,6 +209,20 @@ expression: render(&every_variant())
     }
   },
   "LoopDetected",
+  {
+    "LimitReached": {
+      "limit": {
+        "tool_rounds": {
+          "max": 3
+        }
+      }
+    }
+  },
+  {
+    "LimitReached": {
+      "limit": "wall_clock"
+    }
+  },
   {
     "ToolRoundsExhausted": {
       "limit": 3

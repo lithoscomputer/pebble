@@ -63,7 +63,8 @@ provider priced every response, a `Cost` with its source. The cost is `None`
 rather than a subtotal when a response that used tokens had no price. A
 dropped prompt future cannot return a report. The report also names every file
 the prompt wrote or edited (`files_touched`, sorted, the children's work
-included, deletions left out), the one it touched last, and the
+included, deletions left out; what a background child writes between two prompts
+is on the later report), the one it touched last, and the
 `provider/model` route it ended on. Its `compactions` list each compaction the
 prompt performed, in order, as a `CompactionAccount` with the facts the
 `Message::Compaction` turn records and the summary call's usage: a breakdown of
@@ -269,7 +270,8 @@ An answer that stops at the model's output limit is not replayed: the same
 request would stop at the same place. Pebble keeps the answer as far as it got,
 emits an `output_limit` warning, and asks the model once, in a user turn the
 event stream attributes to the agent, to continue from where it stopped. A
-second cut in the same prompt is reported and left as it stands. A tool call
+second cut in the same prompt is reported and left as it stands, and so is a cut
+in a wrap-up answer. A tool call
 the limit cut short never reaches pebble: `lithos-llm` drops it and reports a
 `truncated_tool_call` warning, which pebble passes on as a `Warning` event.
 
@@ -277,20 +279,39 @@ the limit cut short never reaches pebble: `lithos-llm` drops it and reports a
 
 `CodingAgentOptions::with_max_tool_rounds` bounds how many tool rounds one
 prompt may run, where a round is one model turn that asks for tools plus the
-execution of those calls. Without it there is no limit. Once the rounds are
-spent the model is still asked for its answer; a turn that asks for tools
-instead ends the prompt with `Error::ToolRoundsExhausted`, its calls recorded
-as `Cancelled` without running and a `ToolRoundsExhausted` event on the stream.
-The agent stays open and the next prompt gets a fresh budget. A workflow that
-runs an agent to reach a decision uses this to cap the cost of one decision and
-to fall back to a default when the agent does not reach one.
+execution of those calls. `with_max_turns` bounds model responses instead, and
+`with_wall_clock_timeout` bounds time. None is set by default. They count
+different things and may be set together; the first one reached applies. The next
+prompt gets fresh budgets.
 
-`CodingAgentOptions::with_max_turns` bounds model responses instead. A prompt
-that has used its turns and would ask the model again ends with
-`Error::Interrupted(InterruptReason::TurnLimit)` at the boundary a wall-clock
-timeout uses: every tool call the last turn made has its result. The two
-budgets count different things and may be set together; whichever is reached
-first ends the prompt, with its own error.
+A prompt that reaches one of them wraps up. The stream carries a `LimitReached`
+event, a user turn it attributes to the agent tells the model why, and the model
+is asked for its answer one last time, with tool calls ruled out. That answer is
+the prompt's output, and `PromptReport::limit` names the limit. Check it before
+treating the output as finished work: the model was stopped, and says in the
+answer what it left undone. A workflow that runs an agent to reach a decision
+uses a budget to cap the cost of one decision, and `limit` to fall back to a
+default.
+
+The wrap-up request comes on top of the budget. A prompt with
+`with_max_turns(5)` makes up to six model requests, and one that runs out of
+time gets up to 60 more seconds for its answer. Fallback routes share those
+seconds: a route that takes over a wrap-up has only the time the prompt has
+left. A route that takes over before any limit was reached starts with fresh
+budgets. When the time runs out, the round in progress is cancelled first and
+every tool call in it gets its result; an answer that is already in stands as it
+is.
+
+The prompt fails when the wrap-up produces no answer, which includes a response
+without text. A model that asks for tools anyway, which some providers cannot
+prevent, has those calls recorded as `Cancelled` without running. The error
+names the limit: `Error::ToolRoundsExhausted`,
+`Error::Interrupted(InterruptReason::TurnLimit)`, or
+`Error::Interrupted(InterruptReason::WallClockTimeout)`, which is also how a
+wrap-up that takes too long ends. The agent stays open either way.
+
+A subagent works under the same budgets. When one stops at a limit, its parent is
+told that it did not succeed, which limit it reached, and what it answered.
 
 Applications use `lithos-llm` directly to build clients and use its public
 model types. The Pebble packages do not re-export their dependencies.
@@ -399,6 +420,20 @@ set at creation or restored from its record; spawned children derive theirs from
 the parent. Applications use `agent.session()` to read it.
 
 For a custom policy or approval flow, install `PermissionMiddleware` directly. `CodingAgentOptions::with_recorded_permission_level` records metadata only; it does not enforce permissions. Add a `ToolApprovalService` with `PermissionMiddleware::with_approval` when calls that are not auto-approved should remain visible and ask for approval. Without an approval service, those tools are hidden and direct attempts are denied.
+
+Each approval is on the event stream. `ToolApprovalRequested` names the call and
+the access category of its tool; the arguments are in the `ToolCallStarted`
+before it. `ToolApprovalResolved` says how it ended: `Allowed`, `Denied` with
+the reason, `Cancelled`, or `Failed` when the service itself failed. The event
+sink accepts the request before the service is asked, and the outcome before an
+allowed call runs. If the sink refuses either one, the prompt ends and the tool
+does not run. Show open approvals from these events: a request with no outcome
+for the same session and call is still waiting, or was open when the process
+stopped.
+
+A `ToolApprovalService` receives the call's cancellation token as
+`request.cancellation()` and should return soon after it fires. Whatever it
+returns then is recorded as `Cancelled`, and the tool does not run.
 
 ### Optional application services
 
@@ -574,10 +609,15 @@ a call that is not pending, such as one delivered twice, is refused with
 The application stores the messages, delivers the calls, and makes sure two
 processes do not resume the same conversation at once. An abort or an interrupt
 while the round is running answers its pending calls as `Cancelled`, and the
-application tells whatever holds them. A new agent does not know how many tool
-rounds the prompt has used, so an application that sets
-`AgentConfig::max_tool_rounds` stores `PromptOutcome::tool_round_count` and
-gives the next agent what is left.
+application tells whatever holds them.
+
+Limits cover the whole prompt, across every resume on the same agent. A new
+agent does not know what the prompt has used. An application that sets
+`AgentConfig::max_tool_rounds` or `AgentConfig::max_turns` stores
+`PromptOutcome::tool_round_count` and `turn_count`, and gives the next agent
+what is left. Time is the application's own to measure:
+`AgentControlHandle::wrap_up` acts only on a running prompt, so a deadline that
+passes while a call is pending has to be applied after the prompt resumes.
 
 `CodingAgent` and `ToolRunner` wait for every call in place. There a pending
 outcome becomes a failed call.

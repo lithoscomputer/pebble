@@ -205,6 +205,9 @@ pub trait AgentLifecycle: Send + Sync {
     /// Runs before a natural answer completes the prompt.
     ///
     /// The returned action decides whether the answer completes the prompt.
+    /// A wrap-up answer always does, so this stage does not run for one. The
+    /// future is dropped when the prompt runs out of time while it waits, and
+    /// the answer then stands.
     async fn after_answer(
         &self,
         _context: TurnContext<'_>,

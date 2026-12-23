@@ -182,6 +182,9 @@ impl TextRenderer {
                 error.message
             )),
             CodingEvent::LoopDetected => self.sink.line("[loop] the agent is repeating itself"),
+            CodingEvent::LimitReached { limit } => self.sink.line(&format!(
+                "[limit] {limit} reached; asking for a final answer"
+            )),
             CodingEvent::RouteFailover {
                 from,
                 to,

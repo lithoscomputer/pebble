@@ -6,6 +6,7 @@ use std::result::Result as StdResult;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use lithos_llm::middleware::Extensions;
 use lithos_llm::types::{
     ContentPart, ToolCall, ToolCallKind, ToolDefinition, ToolDefinitionKind, ToolResult,
 };
@@ -242,10 +243,11 @@ pub struct ToolCallRequest {
     descriptor:   ToolDescriptor,
     cancellation: CancellationToken,
     events:       Option<EventHub>,
+    extensions:   Extensions,
 }
 
 impl ToolCallRequest {
-    const fn new(
+    fn new(
         session: SessionScope,
         turn: usize,
         call: ToolCall,
@@ -261,6 +263,7 @@ impl ToolCallRequest {
             arguments,
             cancellation,
             events: None,
+            extensions: Extensions::new(),
         }
     }
 
@@ -292,6 +295,18 @@ impl ToolCallRequest {
     #[must_use]
     pub const fn cancellation(&self) -> &CancellationToken {
         &self.cancellation
+    }
+
+    /// What outer middleware attached to this call for the layers inside it.
+    #[must_use]
+    pub const fn extensions(&self) -> &Extensions {
+        &self.extensions
+    }
+
+    /// The same values, for middleware to add to before it continues the
+    /// chain.
+    pub const fn extensions_mut(&mut self) -> &mut Extensions {
+        &mut self.extensions
     }
 
     /// Takes the call and cancellation signal from this resolved request.

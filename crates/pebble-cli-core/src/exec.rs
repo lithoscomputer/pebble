@@ -12,7 +12,9 @@ use lithos_llm::middleware::RetryPolicy;
 use pebble_coding_agent::environment::LocalEnvironment;
 use pebble_coding_agent::subagents::SubagentOptions;
 use pebble_coding_agent::tools::PermissionLevel;
-use pebble_coding_agent::{CodingAgent, CodingAgentOptions, Error as AgentError, InterruptReason};
+use pebble_coding_agent::{
+    CodingAgent, CodingAgentOptions, Error as AgentError, InterruptReason, PromptLimit,
+};
 use tokio::signal::ctrl_c;
 use tokio_util::sync::CancellationToken;
 
@@ -44,7 +46,8 @@ pub struct ExecArgs {
     #[arg(long, value_enum, default_value_t = PermissionArg::ReadWrite)]
     permission: PermissionArg,
 
-    /// End the prompt after this long, for example 30s, 10m, or 1h.
+    /// Ask for a final answer after this long, for example 30s, 10m, or 1h. The
+    /// answer gets up to a minute more.
     #[arg(long, value_parser = parse_duration, value_name = "DURATION")]
     timeout: Option<Duration>,
 
@@ -169,7 +172,13 @@ async fn exec(args: ExecArgs, style: Style) -> Result<Ending> {
     )
     .await;
     interrupt.abort();
-    match report?.result {
+    let report = report?;
+    match report.result {
+        // The answer is written, but the status still says the time ran out.
+        Ok(_) if report.limit == Some(PromptLimit::WallClock) => {
+            report_interrupt(InterruptReason::WallClockTimeout);
+            Ok(Ending::Interrupted)
+        }
         Ok(_) => Ok(Ending::Answered),
         Err(AgentError::Interrupted(reason)) => {
             report_interrupt(reason);
