@@ -262,6 +262,30 @@ pub(crate) mod rfc3339_millis {
         parse(&text).map_err(DeError::custom)
     }
 
+    /// The same form for a time that may be absent.
+    pub(crate) mod option {
+        use std::time::SystemTime;
+
+        use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+        #[derive(Deserialize, Serialize)]
+        struct Millis(#[serde(with = "super")] SystemTime);
+
+        #[expect(clippy::ref_option, reason = "serde passes the field by reference")]
+        pub(crate) fn serialize<S: Serializer>(
+            time: &Option<SystemTime>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            time.map(Millis).serialize(serializer)
+        }
+
+        pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<SystemTime>, D::Error> {
+            Ok(Option::<Millis>::deserialize(deserializer)?.map(|Millis(time)| time))
+        }
+    }
+
     /// Renders a moment as `YYYY-MM-DDTHH:MM:SS.mmmZ`, truncating toward the
     /// past below a millisecond.
     pub(crate) fn format(time: SystemTime) -> String {

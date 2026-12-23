@@ -744,7 +744,8 @@ impl Agent {
     /// This is [`continue_prompt`](Self::continue_prompt) for a prompt whose
     /// wrap-up request failed. The conversation already ends with the turn
     /// that asks for the answer, so nothing is added to it, no tool can be
-    /// called, and [`AgentEvent::LimitReached`] is not repeated.
+    /// called, and [`AgentEvent::LimitReached`] is not repeated. In a round
+    /// left open, the calls that never started are answered as `Cancelled`.
     ///
     /// # Errors
     ///
@@ -831,7 +832,7 @@ impl Agent {
     ) -> Result<PromptOutcome> {
         let mut turn_count = 0;
         let mut tool_call_count = self
-            .finish_open_round(first_message.is_none(), prompt_cancel)
+            .finish_open_round(first_message.is_none() && wrap_up.is_none(), prompt_cancel)
             .await?;
         let mut tool_round_count = usize::from(tool_call_count > 0);
         let mut next_message = first_message;

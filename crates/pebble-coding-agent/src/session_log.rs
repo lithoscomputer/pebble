@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::SessionId;
 use crate::event::EventSinkError;
-use crate::record::{SessionRecord, StoredMessage};
+use crate::record::{SessionRecord, StoredMessage, WrapUp};
 use crate::types::rfc3339_millis;
 
 /// A durable, append-only log of one session tree's conversations.
@@ -80,6 +80,9 @@ pub enum SessionCommit {
         /// The new last turns, oldest first. Turns that are only valid
         /// together share an entry.
         messages: Vec<StoredMessage>,
+        /// The wrap-up answer the prompt owes after these turns.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wrap_up:  Option<WrapUp>,
     },
     /// Compaction replaced the conversation.
     HistoryReplaced {
@@ -111,7 +114,8 @@ impl SessionRecord {
     ///
     /// When the process stopped in the middle of a tool round, the record says
     /// how far the round got in [`round_progress`](Self::round_progress), and
-    /// [`CodingAgent::continue_prompt`] carries on from there. Be sure that
+    /// [`CodingAgent::continue_prompt`] carries on from there. When the prompt
+    /// had reached a limit, [`wrap_up`](Self::wrap_up) says so. Be sure that
     /// the process that wrote the log has stopped first: nothing here keeps
     /// two from running the same session.
     ///
@@ -144,8 +148,9 @@ impl SessionRecord {
         match (commit, folded) {
             (SessionCommit::Opened { record }, folded) => *folded = Some(*record),
             (_, None) => {}
-            (SessionCommit::Messages { messages }, Some(record)) => {
+            (SessionCommit::Messages { messages, wrap_up }, Some(record)) => {
                 record.messages.extend(messages);
+                record.wrap_up = wrap_up;
                 record.round_progress = matches!(
                     record.messages.last(),
                     Some(StoredMessage::Assistant { tool_calls, .. }) if !tool_calls.is_empty()

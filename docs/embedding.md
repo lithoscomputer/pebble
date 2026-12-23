@@ -126,13 +126,23 @@ what became of a call can add its result there, or drop the call from `started`
 to have it run, before it resumes. `prompt` closes the open round too, and
 answers the calls that never started as `Cancelled`.
 
+If the first process stopped after the prompt was asked to wrap up, the
+record's `wrap_up` names the limit, and `continue_prompt` asks only for the
+wrap-up answer, with tool calls ruled out. A call that never started is
+answered as `Cancelled`. Under a wall-clock timeout, `wrap_up` also holds the
+time the answer is due, and the time between the two processes counts: once it
+has passed, `continue_prompt` fails with
+`Error::Interrupted(InterruptReason::WallClockTimeout)`. An application that
+wants the answer anyway sets a later `deadline` in the record before it
+resumes. A prompt that had not been asked to wrap up starts the budgets in
+`CodingAgentOptions` over.
+
 Three things stay with the application. It makes sure that the first process
 has stopped before another takes over, because nothing in Pebble keeps two from
 running one session. It resumes subagents itself or lets them go: their entries
 are in the log under their own session IDs, and the parent's call that was
 waiting for one is a call whose result was lost. And it keeps queued steering
-and follow-ups, which reach the log only once they are committed. The budgets
-in `CodingAgentOptions` start over with the continued prompt.
+and follow-ups, which reach the log only once they are committed.
 
 ### Model Context Protocol (MCP) servers
 
@@ -361,7 +371,9 @@ prevent, has those calls recorded as `Cancelled` without running. The error
 names the limit: `Error::ToolRoundsExhausted`,
 `Error::Interrupted(InterruptReason::TurnLimit)`, or
 `Error::Interrupted(InterruptReason::WallClockTimeout)`, which is also how a
-wrap-up that takes too long ends. The agent stays open either way.
+wrap-up that takes too long ends. The agent stays open either way. If the
+wrap-up request itself failed, `continue_prompt` asks for the answer again, by
+the same deadline and still without tools.
 
 A subagent works under the same budgets. When one stops at a limit, its parent is
 told that it did not succeed, which limit it reached, and what it answered.
@@ -681,7 +693,9 @@ false for any other version and resuming one fails with
 rather than read back as nothing used, and no ancestry is inferred from it.
 Warm exports preserve the same scope. The optional `round_progress` appears only
 in a record that stops in the middle of a tool round. A build from before it
-ignores the member and cannot continue such a record.
+ignores the member and cannot continue such a record. The optional `wrap_up`
+appears only when the last prompt still owes its wrap-up answer. A build from
+before it ignores the member and continues the prompt with tools.
 
 `pebble_coding_agent::state::SessionLogEntry` is public API as well, and
 evolves the way events do.

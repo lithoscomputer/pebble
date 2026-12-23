@@ -18,7 +18,7 @@ use std::time::SystemTime;
 mod tool_call;
 
 use lithos_llm::types::{ContentPart, ToolCall, ToolResult};
-use pebble_agent::RoundProgress;
+use pebble_agent::{PromptLimit, RoundProgress};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::SessionScope;
@@ -88,6 +88,30 @@ pub struct SessionRecord {
     /// drop the call from [`started`](RoundProgress::started) so that it runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round_progress: Option<RoundProgress>,
+
+    /// The wrap-up answer the last prompt was asked for and did not give.
+    ///
+    /// Absent unless the prompt stopped after it reached a limit. Continuing it
+    /// asks for that answer only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrap_up: Option<WrapUp>,
+}
+
+/// A wrap-up answer a prompt still owes, after it reached a limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct WrapUp {
+    /// The limit the prompt reached.
+    pub limit:    PromptLimit,
+    /// When the answer has to be in, for a prompt with a wall-clock timeout.
+    ///
+    /// Time that passes while no process runs the prompt counts.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rfc3339_millis::option"
+    )]
+    pub deadline: Option<SystemTime>,
 }
 
 impl SessionRecord {
@@ -105,6 +129,7 @@ impl SessionRecord {
             last_event_seq: 0,
             messages: Vec::new(),
             round_progress: None,
+            wrap_up: None,
         }
     }
 

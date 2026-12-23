@@ -2,12 +2,12 @@
 //! API.
 
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use lithos_llm::Client;
-use lithos_llm::types::{ContentPart, ToolCall, ToolResult};
-use pebble_agent::{AgentError, SessionId, SessionScope, ToolScheduling};
+use lithos_llm::types::{ContentPart, ToolCall, ToolChoice, ToolResult};
+use pebble_agent::{AgentError, PromptLimit, SessionId, SessionScope, ToolScheduling};
 use pebble_coding_agent::environment::Environment;
 use pebble_coding_agent::events::{
     CodingAgentEvent, CodingEvent, EventSink, EventSinkError, Usage,
@@ -20,9 +20,13 @@ use pebble_coding_agent::test_support::{
     multi_tool_call_response, scripted_client, text_response, tool_call_response,
 };
 use pebble_coding_agent::tools::RegisteredTool;
-use pebble_coding_agent::{CodingAgent, CompactionOptions, Error, ResumeMode, ShutdownReason};
+use pebble_coding_agent::{
+    CodingAgent, CodingAgentOptions, CompactionOptions, Error, InterruptReason, ResumeMode,
+    ShutdownReason,
+};
 use serde_json::json;
 use tokio::sync::Notify;
+use tokio::time::Instant;
 
 fn environment() -> Arc<dyn Environment> {
     Arc::new(MockEnvironment::linux())
@@ -330,6 +334,185 @@ async fn calls_sent_with_one_identifier_are_recovered_apart() {
         .expect("the successor shuts down");
 }
 
+/// Runs a prompt that is out of tool rounds after `call_1`, and whose model
+/// then asks for `call_2` instead of answering. Returns the session and its
+/// log.
+async fn log_of_a_missed_wrap_up() -> (SessionId, Vec<SessionLogEntry>) {
+    let first = Timeline::default();
+    let (client, _) = scripted_client(vec![
+        ScriptedCall::response(tool_call_response("effect", "call_1", json!({}))),
+        ScriptedCall::response(tool_call_response("effect", "call_2", json!({}))),
+    ]);
+    let mut agent = CodingAgent::builder(client, environment())
+        .model("test/model")
+        .options(
+            CodingAgentOptions::default()
+                .with_max_tool_rounds(1)
+                .with_wall_clock_timeout(Duration::from_secs(600)),
+        )
+        .tools([first.effect_tool()])
+        .session_log(Arc::new(first.clone()))
+        .build()
+        .await
+        .expect("the agent builds");
+    let session_id = agent.session().session_id().clone();
+    let report = agent.prompt("go").await;
+    assert!(matches!(
+        report.result,
+        Err(Error::ToolRoundsExhausted { limit: 1 })
+    ));
+    agent
+        .shutdown(ShutdownReason::Completed)
+        .await
+        .expect("the agent shuts down");
+    (session_id, entries(&first.all()))
+}
+
+/// How many turns of the record ask for a wrap-up answer.
+fn wrap_up_requests(record: &SessionRecord) -> usize {
+    record
+        .messages
+        .iter()
+        .filter(|message| {
+            matches!(message, StoredMessage::User { content, .. }
+                if content.text_content().contains("limit of 1 tool rounds"))
+        })
+        .count()
+}
+
+/// Stops a process at every point after its prompt reached a limit. The
+/// successor configures no limit of its own.
+#[tokio::test]
+async fn a_takeover_after_a_limit_asks_only_for_the_wrap_up() {
+    let (session_id, whole) = log_of_a_missed_wrap_up().await;
+    let limit = PromptLimit::ToolRounds { max: 1 };
+
+    let mut wrapping_up = 0;
+    for stop in 1..=whole.len() {
+        let record = SessionRecord::from_log(&session_id, whole[..stop].to_vec())
+            .expect("the log opened the session");
+        assert_eq!(record.wrap_up.is_some(), wrap_up_requests(&record) == 1);
+        let Some(wrap_up) = record.wrap_up else {
+            continue;
+        };
+        wrapping_up += 1;
+        assert_eq!(wrap_up.limit, limit);
+        assert!(wrap_up.deadline.is_some_and(|deadline| {
+            let left = deadline
+                .duration_since(SystemTime::now())
+                .expect("the deadline is ahead");
+            (Duration::from_secs(630)..=Duration::from_secs(660)).contains(&left)
+        }));
+
+        let second = Timeline::default();
+        let (client, provider) = scripted_client(vec![
+            ScriptedCall::response(text_response("wrapped up")),
+            ScriptedCall::response(text_response("next")),
+        ]);
+        let mut successor =
+            CodingAgent::resume(client, environment(), record, ResumeMode::RecordedModel)
+                .tools([second.effect_tool()])
+                .session_log(Arc::new(second.clone()))
+                .build()
+                .await
+                .expect("the record resumes");
+        let mut events = successor.subscribe();
+
+        let report = successor.continue_prompt().await;
+
+        assert_eq!(report.limit, Some(limit), "stopped at {stop}");
+        assert_eq!(
+            report.result.expect("the wrap-up answers").text.as_deref(),
+            Some("wrapped up")
+        );
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(event.event, CodingEvent::LimitReached { .. }));
+        }
+        let record = successor.to_record();
+        assert_eq!(wrap_up_requests(&record), 1);
+        assert_eq!(record.wrap_up, None, "the answer is in");
+        for (id, text, is_error) in results(&record) {
+            if id == "call_2" {
+                assert!(is_error && text == "Cancelled", "{text}");
+            }
+        }
+
+        // The limit was the last prompt's, not the next one's.
+        let report = successor.prompt("go on").await;
+        assert_eq!(report.limit, None);
+        assert!(report.result.is_ok());
+        let choices: Vec<_> = provider
+            .requests()
+            .iter()
+            .map(|request| request.tool_choice().cloned())
+            .collect();
+        assert_eq!(choices, [Some(ToolChoice::None), Some(ToolChoice::Auto)]);
+        assert_eq!(effects(&second.all(), "call_2"), 0);
+        for stop in 1..=entries(&second.all()).len() {
+            let held = entries(&second.all())[..stop].to_vec();
+            let record = SessionRecord::from_log(&session_id, held)
+                .expect("the successor opened the session again");
+            let answered = record.messages.iter().any(|message| {
+                matches!(message, StoredMessage::Assistant { content, .. } if content == "wrapped up")
+            });
+            assert_eq!(record.wrap_up.is_none(), answered, "third at {stop}");
+        }
+        successor
+            .shutdown(ShutdownReason::Completed)
+            .await
+            .expect("the successor shuts down");
+    }
+    // After the request, after the model asked for a tool, and after that call
+    // got its result.
+    assert_eq!(wrapping_up, 3);
+}
+
+/// The clock is paused, so the time the wrap-up takes is the time it is
+/// allowed.
+#[tokio::test(start_paused = true)]
+async fn a_takeover_keeps_the_deadline_of_the_wrap_up() {
+    let (session_id, whole) = log_of_a_missed_wrap_up().await;
+    let now = SystemTime::now();
+    for (deadline, allowed) in [
+        (now - Duration::from_secs(5), 0..=0),
+        (now + Duration::from_secs(20), 15..=20),
+    ] {
+        let mut record = SessionRecord::from_log(&session_id, whole.clone())
+            .expect("the log opened the session");
+        record
+            .wrap_up
+            .as_mut()
+            .expect("the prompt owes its wrap-up")
+            .deadline = Some(deadline);
+        let (client, _) = client_from(
+            ScriptedProvider::new(vec![ScriptedCall::response(text_response("too late"))])
+                .delayed(Duration::from_secs(40)),
+        );
+        let mut successor =
+            CodingAgent::resume(client, environment(), record, ResumeMode::RecordedModel)
+                .build()
+                .await
+                .expect("the record resumes");
+        let started = Instant::now();
+
+        let report = successor.continue_prompt().await;
+
+        assert!(
+            matches!(
+                report.result,
+                Err(Error::Interrupted(InterruptReason::WallClockTimeout))
+            ),
+            "{report:?}"
+        );
+        let took = started.elapsed().as_secs();
+        assert!(allowed.contains(&took), "the wrap-up took {took}s");
+        successor
+            .shutdown(ShutdownReason::Completed)
+            .await
+            .expect("the successor shuts down");
+    }
+}
+
 /// The record's messages at the precision they are stored with.
 fn stored(record: &SessionRecord) -> Vec<StoredMessage> {
     let json = serde_json::to_string(&record.messages).expect("the messages serialize");
@@ -359,6 +542,7 @@ async fn new_input_after_a_takeover_closes_the_open_round_without_running_it() {
         open,
         entry("ses_open", SessionCommit::Messages {
             messages: vec![calls],
+            wrap_up:  None,
         }),
         entry("ses_child", SessionCommit::ToolStarted {
             tool_call_id: "call_2".into(),

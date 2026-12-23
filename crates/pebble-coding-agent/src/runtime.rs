@@ -108,22 +108,12 @@ struct PromptTotals {
     committed_turns: u64,
 }
 
-/// The wrap-up a prompt still owes, for the next route to ask for.
-#[derive(Clone, Copy)]
-pub(crate) struct WrapUp {
-    /// The limit the prompt reached.
-    limit:    PromptLimit,
-    /// When the prompt has to be over, under a wall-clock timeout.
-    deadline: Option<Instant>,
-}
-
 /// Where one prompt starts: with new input, or from where the history stopped.
 enum PromptStart {
     /// Commit this input, then ask the model.
     Input(CodingInput),
-    /// Ask the model on the history as it stands. With `wrap_up`, the prompt
-    /// reached a limit and only its wrap-up answer is left to ask for.
-    Continue { wrap_up: Option<WrapUp> },
+    /// Ask the model on the history as it stands.
+    Continue,
 }
 
 /// Where an outside task names why it is about to cancel a prompt.
@@ -345,6 +335,7 @@ impl CodingRuntime {
         session.conversation().restore(
             History::from_stored_messages(&record.messages),
             record.round_progress,
+            record.wrap_up,
         );
         Ok(session)
     }
@@ -459,6 +450,7 @@ impl CodingRuntime {
         record
             .round_progress
             .clone_from(&conversation.round_progress);
+        record.wrap_up = conversation.wrap_up();
         drop(conversation);
         record
     }
@@ -846,16 +838,6 @@ impl CodingRuntime {
         self.conversation().limit
     }
 
-    /// The wrap-up the last prompt was asking for when it ended, with the time
-    /// it had left.
-    pub(crate) fn last_prompt_wrap_up(&self) -> Option<WrapUp> {
-        let conversation = self.conversation();
-        conversation.limit.map(|limit| WrapUp {
-            limit,
-            deadline: conversation.deadline,
-        })
-    }
-
     /// The compactions the last prompt completed, this session's own, in
     /// order. A manual compaction between prompts belongs to no prompt.
     pub(crate) fn last_prompt_compactions(&self) -> Vec<CompactionAccount> {
@@ -1164,9 +1146,8 @@ impl CodingRuntime {
     /// [`prompt_with_cancellation`](Self::prompt_with_cancellation) would;
     /// the tool calls that already have their results are not run again.
     ///
-    /// With `wrap_up`, the prompt had reached a limit when the request for its
-    /// wrap-up answer failed. Only that answer is asked for, by the deadline
-    /// the prompt already had.
+    /// A prompt that reached a limit and has not given its wrap-up answer is
+    /// asked only for that, by the deadline it already had.
     ///
     /// # Errors
     ///
@@ -1176,11 +1157,9 @@ impl CodingRuntime {
     /// otherwise fails as `prompt_with_cancellation` does.
     pub(crate) async fn continue_prompt(
         &mut self,
-        wrap_up: Option<WrapUp>,
         cancel: Option<&CancellationToken>,
     ) -> Result<Option<String>> {
-        self.run_prompt(PromptStart::Continue { wrap_up }, cancel)
-            .await
+        self.run_prompt(PromptStart::Continue, cancel).await
     }
 
     /// Runs one prompt, from new input or from where the history stopped, with
@@ -1191,19 +1170,23 @@ impl CodingRuntime {
         start: PromptStart,
         cancel: Option<&CancellationToken>,
     ) -> Result<Option<String>> {
-        let wrap_up = match &start {
-            PromptStart::Input(_) => None,
-            PromptStart::Continue { wrap_up } => *wrap_up,
+        let (limit, deadline) = {
+            let mut conversation = self.conversation();
+            let limit = match &start {
+                PromptStart::Input(_) => None,
+                PromptStart::Continue => conversation.wrap_up().map(|wrap_up| wrap_up.limit),
+            };
+            let deadline = if limit.is_some() {
+                conversation.deadline
+            } else {
+                self.config.wall_clock_timeout.and_then(|timeout| {
+                    // A deadline too far away to represent never comes.
+                    Instant::now().checked_add(timeout.saturating_add(WRAP_UP_GRACE))
+                })
+            };
+            conversation.begin_prompt(limit, deadline);
+            (limit, deadline)
         };
-        let limit = wrap_up.map(|wrap_up| wrap_up.limit);
-        let deadline = match wrap_up {
-            Some(wrap_up) => wrap_up.deadline,
-            None => self.config.wall_clock_timeout.and_then(|timeout| {
-                // A deadline too far away to represent never comes.
-                Instant::now().checked_add(timeout.saturating_add(WRAP_UP_GRACE))
-            }),
-        };
-        self.conversation().begin_prompt(limit, deadline);
         if self.state.current() == CodingAgentState::Closed {
             return Err(Error::SessionClosed);
         }
@@ -1223,7 +1206,7 @@ impl CodingRuntime {
                 self.process_input(input, SkillExpansion::Apply, &prompt_cancel)
                     .await
             }
-            PromptStart::Continue { .. } => self.continue_input(limit, &prompt_cancel).await,
+            PromptStart::Continue => self.continue_input(limit, &prompt_cancel).await,
         };
         self.conversation().finish_prompt_timing();
         // Said here, while the stream is open and before a session that
@@ -1308,15 +1291,16 @@ impl CodingRuntime {
     /// running. The session stays open, and the next prompt gets a fresh
     /// budget.
     ///
-    /// A prompt that is already `wrapping_up` has only until the deadline.
+    /// A prompt that is already `wrapping_up` has only until the deadline,
+    /// whatever timeout this process configures.
     fn start_wall_clock_timer(
         &self,
         prompt_cancel: &CancellationToken,
         deadline: Option<Instant>,
         wrapping_up: bool,
     ) -> Option<WallClockTimer> {
-        let duration = self.config.wall_clock_timeout?;
         let deadline = deadline?;
+        let timeout = self.config.wall_clock_timeout.unwrap_or_default();
         let stop = CancellationToken::new();
         let cancel = prompt_cancel.clone();
         let reason = self.interrupt_reason_handle();
@@ -1325,7 +1309,7 @@ impl CodingRuntime {
         let task = tokio::spawn(async move {
             let expire = async {
                 if !wrapping_up {
-                    sleep(duration).await;
+                    sleep(timeout).await;
                 }
                 // A prompt that has not reached its loop has nothing to wrap
                 // up, so it ends at once.

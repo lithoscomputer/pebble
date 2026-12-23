@@ -34,6 +34,7 @@ use crate::history::History;
 use crate::loop_detection::detect_loop;
 use crate::policy::{CompactionPolicy, ContextPolicy, ContextPreparation};
 use crate::profile::ModelFacts;
+use crate::record::WrapUp;
 use crate::session_log::SessionCommit;
 use crate::skills::{ExpandedInput, SkillExpansion, expand_skill};
 use crate::subagent::SubagentSupervisor;
@@ -323,12 +324,31 @@ impl ConversationState {
             Some(Message::Assistant { tool_calls, .. }) if !tool_calls.is_empty()
         )
         .then(agent::RoundProgress::default);
-        self.log(|| SessionCommit::Messages {
-            messages: messages.iter().map(Message::to_stored_message).collect(),
-        });
         for message in messages {
             self.history.push(message);
         }
+        self.log(|| SessionCommit::Messages {
+            messages: self.history.turns()[start..]
+                .iter()
+                .map(Message::to_stored_message)
+                .collect(),
+            wrap_up:  self.wrap_up(),
+        });
+    }
+
+    /// The wrap-up answer the prompt was asked for and has not given.
+    pub(super) fn wrap_up(&self) -> Option<WrapUp> {
+        let answered = self.round_progress.is_none()
+            && matches!(self.history.turns().last(), Some(Message::Assistant { .. }));
+        let limit = self.limit.filter(|_| !answered)?;
+        let deadline = self.deadline.and_then(|deadline| {
+            let now = (Deadline::now(), SystemTime::now());
+            match deadline.checked_duration_since(now.0) {
+                Some(left) => now.1.checked_add(left),
+                None => now.1.checked_sub(now.0.duration_since(deadline)),
+            }
+        });
+        Some(WrapUp { limit, deadline })
     }
 
     pub(super) fn replace_history(&mut self, history: History) {
@@ -344,9 +364,20 @@ impl ConversationState {
         &mut self,
         history: History,
         round_progress: Option<agent::RoundProgress>,
+        wrap_up: Option<WrapUp>,
     ) {
         self.history = history;
         self.round_progress = round_progress;
+        self.limit = wrap_up.map(|wrap_up| wrap_up.limit);
+        self.deadline = wrap_up
+            .and_then(|wrap_up| wrap_up.deadline)
+            .and_then(|deadline| {
+                // One that has passed leaves no time.
+                let left = deadline
+                    .duration_since(SystemTime::now())
+                    .unwrap_or_default();
+                Deadline::now().checked_add(left)
+            });
         self.dirty_from = Some(0);
     }
 

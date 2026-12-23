@@ -1920,6 +1920,14 @@ impl CodingAgent {
     /// told that its result was lost. [`prompt`](Self::prompt) closes such a
     /// round too, but answers the calls that never started as `Cancelled`.
     ///
+    /// A prompt that stopped after it reached a limit, but before its wrap-up
+    /// answer, is asked for that answer only: it can call no tool, and the
+    /// calls of an open round that never started are answered as `Cancelled`.
+    /// Under a wall-clock timeout the answer is due when it was before, and
+    /// once that time has passed this fails with
+    /// [`InterruptReason::WallClockTimeout`](crate::InterruptReason::WallClockTimeout).
+    /// Any other prompt starts its budgets over.
+    ///
     /// A resumed agent loads memory, discovers skills, and builds its system
     /// prompt for the model it runs on before this call, so a handoff to
     /// another model asks that model with a prompt written for it.
@@ -1998,7 +2006,7 @@ impl CodingAgent {
     }
 
     async fn continue_inner(&mut self, cancel: Option<&CancellationToken>) -> PromptReport {
-        let result = self.inner.continue_prompt(None, cancel).await;
+        let result = self.inner.continue_prompt(cancel).await;
         self.finish_prompt(result, cancel).await
     }
 
@@ -2023,11 +2031,10 @@ impl CodingAgent {
                 break;
             };
             let committed_output = totals.committed_turns > 0;
-            // A new route starts its own budgets, but a prompt that was
-            // wrapping up only has its answer left to give.
-            let wrap_up = self.inner.last_prompt_wrap_up();
+            // The next route starts its own budgets, unless the prompt was
+            // wrapping up: its record then says that only the answer is left.
             match self.fail_over(&route, error, committed_output).await {
-                Ok(()) => result = self.inner.continue_prompt(wrap_up, cancel).await,
+                Ok(()) => result = self.inner.continue_prompt(cancel).await,
                 Err(build_error) => {
                     result = Err(build_error);
                     break;
