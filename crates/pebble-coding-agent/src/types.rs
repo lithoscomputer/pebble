@@ -1201,10 +1201,11 @@ pub enum CodingEvent {
         /// The limit the prompt reached.
         limit: PromptLimit,
     },
-    /// The model asked for tools after the prompt had run every tool round
-    /// its budget allows, in place of giving its wrap-up answer.
+    /// The model gave no wrap-up answer after the prompt had run every tool
+    /// round its budget allows: it asked for tools again, or its response had
+    /// no text.
     ///
-    /// The calls of that turn were recorded as `Cancelled` without running.
+    /// Any calls of that turn were recorded as `Cancelled` without running.
     /// The prompt ends with
     /// [`Error::ToolRoundsExhausted`](crate::Error::ToolRoundsExhausted), and
     /// the session stays open.

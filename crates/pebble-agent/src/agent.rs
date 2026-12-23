@@ -181,9 +181,10 @@ pub struct AgentConfig {
     /// why, and the model is asked one last time under [`ToolChoice::None`].
     /// Its answer completes the prompt, and [`PromptOutcome::limit`] names the
     /// limit. Steering and follow-ups that arrive too late for that request
-    /// stay queued for the next prompt. A model that asks for tools anyway
-    /// ends the prompt with [`AgentError::NoWrapUpAnswer`]; those calls are
-    /// answered as `Cancelled` without running, so history stays paired. With
+    /// stay queued for the next prompt. A model that answers without text, or
+    /// asks for tools anyway, ends the prompt with
+    /// [`AgentError::NoWrapUpAnswer`]; those calls are answered as
+    /// `Cancelled` without running, so history stays paired. With
     /// `Some(0)`, the wrap-up is the prompt's only request.
     pub max_tool_rounds:   Option<usize>,
     /// The most model turns one prompt may take. `None` sets no limit.
@@ -690,7 +691,7 @@ impl Agent {
     /// # Errors
     ///
     /// As [`continue_prompt`](Self::continue_prompt), and
-    /// [`AgentError::NoWrapUpAnswer`] when the model asks for tools anyway.
+    /// [`AgentError::NoWrapUpAnswer`] when the model gives no answer in text.
     pub async fn continue_wrap_up_with_cancellation(
         &mut self,
         limit: PromptLimit,
@@ -921,9 +922,17 @@ impl Agent {
                     if prompt_cancel.is_cancelled() {
                         return Err(AgentError::Aborted);
                     }
-                    // Nothing follows a wrap-up answer. An answer that was in
-                    // before the time ran out needs no wrap-up after it.
-                    if wrap_up.is_some() || self.control.ends_at_answer() {
+                    // Nothing follows a wrap-up, so one without text leaves the
+                    // prompt without an answer.
+                    if let Some(limit) = wrap_up {
+                        if response.text().trim().is_empty() {
+                            return Err(AgentError::NoWrapUpAnswer { limit });
+                        }
+                        break response;
+                    }
+                    // An answer that was in before the time ran out needs no
+                    // wrap-up after it.
+                    if self.control.ends_at_answer() {
                         break response;
                     }
                     if round_cancel.is_cancelled() || self.control.is_paused() {
@@ -2274,6 +2283,29 @@ mod tests {
             ContentPart::ToolResult(result) if result.is_error && result.tool_call_id == "call_1"
         ));
         agent.prompt("again").await.expect("the agent is reusable");
+    }
+
+    #[tokio::test]
+    async fn a_wrap_up_without_text_fails_the_prompt() {
+        let config = AgentConfig {
+            max_turns: Some(1),
+            ..AgentConfig::default()
+        };
+        let (mut agent, _requests, _executions) =
+            recorded_agent(config, [counting_call("call"), text_response(" \n")]);
+
+        let error = agent
+            .prompt("work")
+            .await
+            .expect_err("the model gave no answer");
+
+        assert!(
+            matches!(error, AgentError::NoWrapUpAnswer {
+                limit: PromptLimit::ModelTurns { max: 1 },
+            }),
+            "{error:?}"
+        );
+        assert_eq!(agent.state(), AgentState::Idle);
     }
 
     #[tokio::test]

@@ -12,6 +12,7 @@ use lithos_llm::types::{
 };
 use pebble_agent as agent;
 use serde_json::Value;
+use tokio::time::Instant as Deadline;
 use tokio_util::sync::CancellationToken;
 
 use super::control::{actor_from_attribution, input_message, input_source_from_attribution};
@@ -107,7 +108,7 @@ pub(super) struct ConversationState {
     /// Whether the last applied projection includes a transient task reminder.
     projected_reminder: bool,
     pub(super) file_tracker: FileTracker,
-    /// What this prompt wrote or edited, the children's work included.
+    /// What the session tree wrote or edited since the last report.
     pub(super) files: PromptFiles,
     pub(super) totals: PromptTotals,
     pub(super) activated_skill_context_observed: bool,
@@ -123,6 +124,8 @@ pub(super) struct ConversationState {
     output_limit_continuations: u32,
     /// The limit this prompt reached, once it is wrapping up.
     pub(super) limit: Option<agent::PromptLimit>,
+    /// When this prompt has to be over, its wrap-up included.
+    pub(super) deadline: Option<Deadline>,
 }
 
 impl ConversationState {
@@ -146,14 +149,18 @@ impl ConversationState {
             boundary_error: None,
             output_limit_continuations: 0,
             limit: None,
+            deadline: None,
         }
     }
 
     /// Resets prompt-local bookkeeping while retaining history and its
-    /// projection. `wrap_up` is the limit the prompt has already reached.
-    pub(super) fn begin_prompt(&mut self, wrap_up: Option<agent::PromptLimit>) {
+    /// projection. `limit` is the one the prompt has already reached.
+    pub(super) fn begin_prompt(
+        &mut self,
+        limit: Option<agent::PromptLimit>,
+        deadline: Option<Deadline>,
+    ) {
         self.totals = PromptTotals::default();
-        self.files.reset();
         self.compaction_failed = false;
         self.pending_task_reminder = None;
         self.local_context_window = None;
@@ -161,7 +168,8 @@ impl ConversationState {
         self.tool_start = None;
         self.boundary_error = None;
         self.output_limit_continuations = 0;
-        self.limit = wrap_up;
+        self.limit = limit;
+        self.deadline = deadline;
     }
 
     fn begin_inference(&mut self, local: ContextWindowSnapshot) {

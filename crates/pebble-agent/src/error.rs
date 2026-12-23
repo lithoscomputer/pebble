@@ -71,12 +71,12 @@ pub enum AgentError {
     /// The current prompt was aborted.
     #[error("the agent prompt was aborted")]
     Aborted,
-    /// The prompt reached a limit, and the model asked for tools in place of
-    /// the wrap-up answer.
+    /// The prompt reached a limit, and the model gave no wrap-up answer: it
+    /// asked for tools, or its response had no text.
     ///
-    /// The calls of that turn were answered as `Cancelled` without running,
+    /// Any calls of that turn were answered as `Cancelled` without running,
     /// and the conversation is left paired.
-    #[error("the prompt reached its {limit}, and the model asked for tools instead of answering")]
+    #[error("the prompt reached its {limit}, and the model gave no answer")]
     NoWrapUpAnswer {
         /// The limit the prompt reached.
         limit: PromptLimit,

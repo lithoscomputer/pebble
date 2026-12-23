@@ -25,7 +25,7 @@ use lithos_llm::types::{Error as LlmError, ErrorKind as LlmErrorKind, ReasoningE
 use pebble_agent::{Agent, AgentControlHandle, PromptLimit, ToolMiddleware};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep, sleep_until};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
@@ -107,13 +107,22 @@ struct PromptTotals {
     committed_turns: u64,
 }
 
+/// The wrap-up a prompt still owes, for the next route to ask for.
+#[derive(Clone, Copy)]
+pub(crate) struct WrapUp {
+    /// The limit the prompt reached.
+    limit:    PromptLimit,
+    /// When the prompt has to be over, under a wall-clock timeout.
+    deadline: Option<Instant>,
+}
+
 /// Where one prompt starts: with new input, or from where the history stopped.
 enum PromptStart {
     /// Commit this input, then ask the model.
     Input(CodingInput),
     /// Ask the model on the history as it stands. With `wrap_up`, the prompt
-    /// reached that limit and only its wrap-up answer is left to ask for.
-    Continue { wrap_up: Option<PromptLimit> },
+    /// reached a limit and only its wrap-up answer is left to ask for.
+    Continue { wrap_up: Option<WrapUp> },
 }
 
 /// Where an outside task names why it is about to cancel a prompt.
@@ -809,15 +818,25 @@ impl CodingRuntime {
         self.conversation().totals.usage
     }
 
-    /// The files the last prompt wrote or edited, this session's and its
-    /// children's, in touch order, and the most recent of them.
-    pub(crate) fn last_prompt_files(&self) -> (Vec<String>, Option<String>) {
-        self.conversation().files.snapshot()
+    /// The files this session and its children wrote or edited since the last
+    /// call, in touch order, and the most recent of them.
+    pub(crate) fn take_files_touched(&self) -> (Vec<String>, Option<String>) {
+        self.conversation().files.take()
     }
 
     /// The limit the last prompt reached before the model had answered.
     pub(crate) fn last_prompt_limit(&self) -> Option<PromptLimit> {
         self.conversation().limit
+    }
+
+    /// The wrap-up the last prompt was asking for when it ended, with the time
+    /// it had left.
+    pub(crate) fn last_prompt_wrap_up(&self) -> Option<WrapUp> {
+        let conversation = self.conversation();
+        conversation.limit.map(|limit| WrapUp {
+            limit,
+            deadline: conversation.deadline,
+        })
     }
 
     /// The compactions the last prompt completed, this session's own, in
@@ -1128,8 +1147,9 @@ impl CodingRuntime {
     /// [`prompt_with_cancellation`](Self::prompt_with_cancellation) would;
     /// the tool calls that already have their results are not run again.
     ///
-    /// With `wrap_up`, the prompt had reached that limit when the request for
-    /// its wrap-up answer failed, and only that answer is asked for.
+    /// With `wrap_up`, the prompt had reached a limit when the request for its
+    /// wrap-up answer failed. Only that answer is asked for, by the deadline
+    /// the prompt already had.
     ///
     /// # Errors
     ///
@@ -1139,7 +1159,7 @@ impl CodingRuntime {
     /// otherwise fails as `prompt_with_cancellation` does.
     pub(crate) async fn continue_prompt(
         &mut self,
-        wrap_up: Option<PromptLimit>,
+        wrap_up: Option<WrapUp>,
         cancel: Option<&CancellationToken>,
     ) -> Result<Option<String>> {
         self.run_prompt(PromptStart::Continue { wrap_up }, cancel)
@@ -1158,7 +1178,15 @@ impl CodingRuntime {
             PromptStart::Input(_) => None,
             PromptStart::Continue { wrap_up } => *wrap_up,
         };
-        self.conversation().begin_prompt(wrap_up);
+        let limit = wrap_up.map(|wrap_up| wrap_up.limit);
+        let deadline = match wrap_up {
+            Some(wrap_up) => wrap_up.deadline,
+            None => self.config.wall_clock_timeout.and_then(|timeout| {
+                // A deadline too far away to represent never comes.
+                Instant::now().checked_add(timeout.saturating_add(WRAP_UP_GRACE))
+            }),
+        };
+        self.conversation().begin_prompt(limit, deadline);
         if self.state.current() == CodingAgentState::Closed {
             return Err(Error::SessionClosed);
         }
@@ -1172,13 +1200,13 @@ impl CodingRuntime {
         let event_failure = self.emitter.failure_token();
         let event_link = link_cancellation(&event_failure, &prompt_cancel);
 
-        let timer = self.start_wall_clock_timer(&prompt_cancel, wrap_up.is_some());
+        let timer = self.start_wall_clock_timer(&prompt_cancel, deadline, limit.is_some());
         let result = match start {
             PromptStart::Input(input) => {
                 self.process_input(input, SkillExpansion::Apply, &prompt_cancel)
                     .await
             }
-            PromptStart::Continue { wrap_up } => self.continue_input(wrap_up, &prompt_cancel).await,
+            PromptStart::Continue { .. } => self.continue_input(limit, &prompt_cancel).await,
         };
         self.conversation().finish_prompt_timing();
         // Said here, while the stream is open and before a session that
@@ -1255,20 +1283,23 @@ impl CodingRuntime {
     /// Starts the task that ends a prompt which has taken too long.
     ///
     /// When the time is up the timer asks the loop to wrap up, and gives the
-    /// wrap-up answer [`WRAP_UP_GRACE`] to arrive. After that it cancels the
-    /// prompt rather than dropping it, so the loop unwinds through its own
-    /// checkpoints. Either way every tool call still has its result recorded:
-    /// a running call is cancelled and keeps its own result, and a call not
-    /// yet started is answered `Cancelled` without running. The session stays
-    /// open, and the next prompt gets a fresh budget.
+    /// wrap-up answer until `deadline`, [`WRAP_UP_GRACE`] later, to arrive.
+    /// Then it cancels the prompt rather than dropping it, so the loop unwinds
+    /// through its own checkpoints. Either way every tool call still has
+    /// its result recorded: a running call is cancelled and keeps its own
+    /// result, and a call not yet started is answered `Cancelled` without
+    /// running. The session stays open, and the next prompt gets a fresh
+    /// budget.
     ///
-    /// A prompt that is already `wrapping_up` has only the grace period.
+    /// A prompt that is already `wrapping_up` has only until the deadline.
     fn start_wall_clock_timer(
         &self,
         prompt_cancel: &CancellationToken,
+        deadline: Option<Instant>,
         wrapping_up: bool,
     ) -> Option<WallClockTimer> {
         let duration = self.config.wall_clock_timeout?;
+        let deadline = deadline?;
         let stop = CancellationToken::new();
         let cancel = prompt_cancel.clone();
         let reason = self.interrupt_reason_handle();
@@ -1282,7 +1313,7 @@ impl CodingRuntime {
                 // A prompt that has not reached its loop has nothing to wrap
                 // up, so it ends at once.
                 if wrapping_up || control.wrap_up(PromptLimit::WallClock) {
-                    sleep(WRAP_UP_GRACE).await;
+                    sleep_until(deadline).await;
                 }
             };
             tokio::select! {

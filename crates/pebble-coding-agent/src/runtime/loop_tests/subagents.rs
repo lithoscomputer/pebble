@@ -26,6 +26,7 @@ use lithos_llm::types::{ContentPart, Request, Role};
 use pebble_agent::{ToolCallNext, ToolCallRequest, ToolMiddleware, ToolOutcome, ToolSystemError};
 use serde_json::json;
 use tokio::runtime::Handle;
+use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
 
 use super::super::testing::{TestProfile, builder, wait_for_event};
@@ -1677,7 +1678,7 @@ async fn a_childs_writes_land_on_the_parents_prompt() {
         .expect("the prompt succeeds");
 
     assert_eq!(output.as_deref(), Some("both written"));
-    let (touched, last) = parent.last_prompt_files();
+    let (touched, last) = parent.take_files_touched();
     assert_eq!(
         touched,
         ["/home/test/parent.txt", "/home/test/child.txt"],
@@ -1691,9 +1692,168 @@ async fn a_childs_writes_land_on_the_parents_prompt() {
         .expect("the prompt succeeds");
     assert_eq!(next.as_deref(), Some("nothing more"));
     assert_eq!(
-        parent.last_prompt_files(),
+        parent.take_files_touched(),
         (Vec::new(), None),
         "a new prompt starts with nothing touched"
+    );
+    parent
+        .shutdown(ShutdownReason::Completed)
+        .await
+        .expect("the parent shuts down");
+}
+
+/// A wrap-up ends a prompt without waiting for its background children. What
+/// such a child writes is on the report of the prompt it wrote under, or on the
+/// next one when it wrote between the two.
+#[tokio::test]
+async fn a_background_childs_writes_are_reported_while_it_still_runs() {
+    let task = "child scribe: write two notes";
+    let write = |path: &str| {
+        ScriptedCall::response(tool_call_response(
+            "write_file",
+            path,
+            json!({ "file_path": path, "content": "theirs" }),
+        ))
+    };
+    let pause = |id: &str| ScriptedCall::response(tool_call_response("pause", id, json!({})));
+    // Both sessions have the same four rounds. The parent spends them all on
+    // each prompt, so each one ends with a wrap-up.
+    let parent_prompt = |answer: &str| {
+        (0..4)
+            .map(|index| {
+                ScriptedCall::response(tool_call_response(
+                    "noop",
+                    &format!("{answer}_{index}"),
+                    json!({}),
+                ))
+            })
+            .chain([ScriptedCall::response(text_response(answer))])
+            .collect::<Vec<_>>()
+    };
+    let (client, _provider) = routed_client(
+        ScriptedProvider::new([parent_prompt("first"), parent_prompt("second")].concat()),
+        vec![(
+            task,
+            ScriptedProvider::new(vec![
+                write("/home/test/one.txt"),
+                pause("pause_1"),
+                write("/home/test/two.txt"),
+                pause("pause_2"),
+                ScriptedCall::PendingOpen,
+            ]),
+        )],
+    );
+    // A pause starts after the write before it was committed.
+    let paused = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let pause_tool = RegisteredTool::function("pause", "Pauses", json!({ "type": "object" }), {
+        let (paused, resume) = (Arc::clone(&paused), Arc::clone(&resume));
+        move |_context, _arguments| {
+            let (paused, resume) = (Arc::clone(&paused), Arc::clone(&resume));
+            async move {
+                paused.notify_one();
+                resume.notified().await;
+                Ok("resumed".to_owned())
+            }
+        }
+    });
+    let mut parent = builder(client)
+        .tools([
+            noop_tool("write_file").allow_in_subagents(),
+            noop_tool("noop"),
+            pause_tool.allow_in_subagents(),
+        ])
+        .options(
+            CodingAgentOptions::default()
+                .with_max_tool_rounds(4)
+                .with_loop_detection(false),
+        )
+        .subagents(SubagentOptions::enabled())
+        .build()
+        .expect("the parent builds");
+    parent.initialize().await.expect("initialization succeeds");
+    parent
+        .subagent_supervisor()
+        .expect("subagents are enabled")
+        .clone()
+        .spawn_with_parent_notification(parent.session(), task.to_owned(), "Scribe".to_owned())
+        .expect("the child spawns");
+
+    timeout(Duration::from_secs(5), paused.notified())
+        .await
+        .expect("the child writes the first note");
+    let first = parent.prompt("go").await.expect("the wrap-up answers");
+    assert_eq!(first.as_deref(), Some("first"));
+    assert_eq!(parent.take_files_touched().0, ["/home/test/one.txt"]);
+
+    resume.notify_one();
+    timeout(Duration::from_secs(5), paused.notified())
+        .await
+        .expect("the child writes the second note");
+    let second = parent.prompt("again").await.expect("the wrap-up answers");
+    assert_eq!(second.as_deref(), Some("second"));
+    assert_eq!(parent.take_files_touched().0, ["/home/test/two.txt"]);
+
+    resume.notify_one();
+    parent
+        .shutdown(ShutdownReason::Completed)
+        .await
+        .expect("the parent shuts down");
+}
+
+/// The answer of a child stopped at a limit is not finished work, so the parent
+/// is told both that and the answer.
+#[tokio::test]
+async fn a_child_stopped_at_a_limit_is_not_a_success() {
+    let task = "child worker: edit the files";
+    let (client, provider) = routed_client(
+        ScriptedProvider::new(vec![
+            ScriptedCall::response(tool_call_response(
+                "spawn_agent",
+                "spawn",
+                json!({ "task": task }),
+            )),
+            ScriptedCall::response(tool_call_response("wait", "wait", json!({}))),
+            ScriptedCall::response(text_response("understood")),
+        ]),
+        vec![(
+            task,
+            ScriptedProvider::new(vec![
+                ScriptedCall::response(tool_call_response("noop", "call_1", json!({}))),
+                ScriptedCall::response(tool_call_response("noop", "call_2", json!({}))),
+                ScriptedCall::response(tool_call_response("noop", "call_3", json!({}))),
+                ScriptedCall::response(text_response("read the files, edited none")),
+            ]),
+        )],
+    );
+    let mut parent = builder(client)
+        .tools([noop_tool("noop").allow_in_subagents()])
+        .options(
+            CodingAgentOptions::default()
+                .with_max_turns(3)
+                .with_loop_detection(false),
+        )
+        .subagents(SubagentOptions::enabled())
+        .build()
+        .expect("the parent builds");
+    parent.initialize().await.expect("initialization succeeds");
+    let mut events = parent.subscribe();
+
+    parent
+        .prompt("delegate")
+        .await
+        .expect("the prompt succeeds");
+
+    let waited = tool_result_text(&provider.root().requests()[2], "wait");
+    assert!(waited.contains("success: false"), "{waited}");
+    assert!(waited.contains("limit of 3 model turns"), "{waited}");
+    assert!(waited.contains("read the files, edited none"), "{waited}");
+    let published = settled(&mut parent, &mut events).await;
+    assert!(
+        published
+            .iter()
+            .any(|event| matches!(event, CodingEvent::SubAgentCompleted { success: false, .. })),
+        "{published:?}"
     );
     parent
         .shutdown(ShutdownReason::Completed)

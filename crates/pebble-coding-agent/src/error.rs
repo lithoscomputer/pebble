@@ -183,10 +183,11 @@ pub enum Error {
     Interrupted(InterruptReason),
 
     /// The prompt had run every tool round
-    /// [`CodingAgentOptions::with_max_tool_rounds`] allows, and the model asked
-    /// for tools again in place of giving its wrap-up answer.
+    /// [`CodingAgentOptions::with_max_tool_rounds`] allows, and the model gave
+    /// no wrap-up answer: it asked for tools again, or its response had no
+    /// text.
     ///
-    /// The calls of that turn were recorded as `Cancelled` without running,
+    /// Any calls of that turn were recorded as `Cancelled` without running,
     /// history is paired, and the agent is open for the next prompt.
     ///
     /// [`CodingAgentOptions::with_max_tool_rounds`]: crate::CodingAgentOptions::with_max_tool_rounds

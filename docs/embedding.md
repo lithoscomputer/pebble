@@ -63,7 +63,8 @@ provider priced every response, a `Cost` with its source. The cost is `None`
 rather than a subtotal when a response that used tokens had no price. A
 dropped prompt future cannot return a report. The report also names every file
 the prompt wrote or edited (`files_touched`, sorted, the children's work
-included, deletions left out), the one it touched last, and the
+included, deletions left out; what a background child writes between two prompts
+is on the later report), the one it touched last, and the
 `provider/model` route it ended on. Its `compactions` list each compaction the
 prompt performed, in order, as a `CompactionAccount` with the facts the
 `Message::Compaction` turn records and the summary call's usage: a breakdown of
@@ -292,18 +293,25 @@ answer what it left undone. A workflow that runs an agent to reach a decision
 uses a budget to cap the cost of one decision, and `limit` to fall back to a
 default.
 
-The wrap-up request comes on top of the budget. A prompt with `with_max_turns(5)`
-makes up to six model requests, and one that runs out of time gets up to 60 more
-seconds for its answer. When the time runs out, the round in progress is
-cancelled first and every tool call in it gets its result; an answer that is
-already in stands as it is.
+The wrap-up request comes on top of the budget. A prompt with
+`with_max_turns(5)` makes up to six model requests, and one that runs out of
+time gets up to 60 more seconds for its answer. Fallback routes share those
+seconds: a route that takes over a wrap-up has only the time the prompt has
+left. A route that takes over before any limit was reached starts with fresh
+budgets. When the time runs out, the round in progress is cancelled first and
+every tool call in it gets its result; an answer that is already in stands as it
+is.
 
-The prompt fails when the wrap-up produces no answer. A model that asks for tools
-anyway, which some providers cannot prevent, has those calls recorded as
-`Cancelled` without running. The error names the limit:
-`Error::ToolRoundsExhausted`, `Error::Interrupted(InterruptReason::TurnLimit)`,
-or `Error::Interrupted(InterruptReason::WallClockTimeout)`, which is also how a
+The prompt fails when the wrap-up produces no answer, which includes a response
+without text. A model that asks for tools anyway, which some providers cannot
+prevent, has those calls recorded as `Cancelled` without running. The error
+names the limit: `Error::ToolRoundsExhausted`,
+`Error::Interrupted(InterruptReason::TurnLimit)`, or
+`Error::Interrupted(InterruptReason::WallClockTimeout)`, which is also how a
 wrap-up that takes too long ends. The agent stays open either way.
+
+A subagent works under the same budgets. When one stops at a limit, its parent is
+told that it did not succeed, which limit it reached, and what it answered.
 
 Applications use `lithos-llm` directly to build clients and use its public
 model types. The Pebble packages do not re-export their dependencies.

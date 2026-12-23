@@ -221,7 +221,7 @@ impl RouteTotals {
         self.timing.inference = self.timing.inference.saturating_add(timing.inference);
         self.timing.tool = self.timing.tool.saturating_add(timing.tool);
         self.compactions.extend(runtime.last_prompt_compactions());
-        let (touched, last) = runtime.last_prompt_files();
+        let (touched, last) = runtime.take_files_touched();
         for path in touched {
             if !self.files_touched.contains(&path) {
                 self.files_touched.push(path);
@@ -498,7 +498,8 @@ pub struct PromptReport {
     pub timing:            PromptTiming,
     /// Every file this prompt wrote or edited, sorted, each once: this
     /// session's successful `write_file`, `edit_file`, and `apply_patch`
-    /// calls and those of the children it ran. A patch's paths come from the
+    /// calls and those of its children. What a background child writes between
+    /// two prompts is on the later one's report. A patch's paths come from the
     /// parsed patch; a moved file is recorded at its destination. Deletions
     /// are not recorded.
     pub files_touched:     Vec<String>,
@@ -2002,7 +2003,7 @@ impl CodingAgent {
             let committed_output = totals.committed_turns > 0;
             // A new route starts its own budgets, but a prompt that was
             // wrapping up only has its answer left to give.
-            let wrap_up = self.inner.last_prompt_limit();
+            let wrap_up = self.inner.last_prompt_wrap_up();
             match self.fail_over(&route, error, committed_output).await {
                 Ok(()) => result = self.inner.continue_prompt(wrap_up, cancel).await,
                 Err(build_error) => {

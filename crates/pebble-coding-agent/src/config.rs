@@ -444,8 +444,9 @@ impl CodingAgentOptions {
     /// When the time is up, the round in progress is cancelled and the prompt
     /// wraps up as it does under
     /// [`with_max_tool_rounds`](Self::with_max_tool_rounds). An answer that is
-    /// already in stands as it is. The wrap-up gets up to 60 more seconds;
-    /// a prompt that has no answer by then ends with
+    /// already in stands as it is. The wrap-up gets up to 60 more seconds,
+    /// shared by every fallback route it is asked on; a prompt that has no
+    /// answer by then ends with
     /// [`InterruptReason::WallClockTimeout`](crate::InterruptReason::WallClockTimeout).
     /// The agent stays open; the next prompt gets a fresh budget.
     #[must_use]
@@ -473,11 +474,11 @@ impl CodingAgentOptions {
     /// children still running, wait for the next prompt. With `0`, the wrap-up
     /// is the prompt's only request.
     ///
-    /// Some providers cannot rule tool calls out. A model that asks for tools
-    /// anyway ends the prompt with
-    /// [`Error::ToolRoundsExhausted`](crate::Error::ToolRoundsExhausted). The
-    /// calls of that turn are recorded as `Cancelled` without running, so
-    /// history stays paired, and the stream carries
+    /// A model that answers without text ends the prompt with
+    /// [`Error::ToolRoundsExhausted`](crate::Error::ToolRoundsExhausted). So
+    /// does one that asks for tools anyway, which some providers cannot rule
+    /// out. The calls of that turn are recorded as `Cancelled` without running,
+    /// so history stays paired, and the stream carries
     /// [`ToolRoundsExhausted`](crate::events::CodingEvent::ToolRoundsExhausted).
     /// The agent stays open for the next prompt either way.
     ///
@@ -499,7 +500,7 @@ impl CodingAgentOptions {
     /// A turn is one model response. A prompt that has used `max_turns` of
     /// them and would ask the model again wraps up instead, as it does under
     /// `with_max_tool_rounds`; the wrap-up request comes on top of
-    /// `max_turns`. A model that asks for tools there ends the prompt with
+    /// `max_turns`. A model that gives no answer there ends the prompt with
     /// [`Error::Interrupted`](crate::Error::Interrupted) carrying
     /// [`InterruptReason::TurnLimit`](crate::InterruptReason::TurnLimit). Every
     /// tool call has its result, and the agent stays open for the next
