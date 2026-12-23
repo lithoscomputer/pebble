@@ -1,8 +1,10 @@
 //! Prompts that return while a tool call is held outside the process.
 
 use std::collections::{HashSet, VecDeque};
+use std::future::pending;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::stream;
@@ -16,11 +18,16 @@ use pebble_agent::{
     Agent, AgentBuilder, AgentConfig, AgentControlHandle, AgentError, AgentEvent, AgentState,
     ConversationProjection, ModelService, Tool, ToolAnswer, ToolCallNext, ToolCallRequest,
     ToolCatalog, ToolDiscoveryNext, ToolErrorKind, ToolMiddleware, ToolOutcome, ToolOutputMetadata,
-    ToolSystemError, TurnContext,
+    ToolScheduling, ToolSystemError, TurnContext,
 };
 use serde_json::json;
 use tokio::sync::broadcast;
+use tokio::task::yield_now;
+use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
+
+/// How long a test waits for a prompt that must not hang.
+const PATIENCE: Duration = Duration::from_secs(5);
 
 type Requests = Arc<Mutex<Vec<Request>>>;
 
@@ -594,6 +601,148 @@ async fn a_resumed_prompt_keeps_the_round_budget_it_has_left() {
     );
     let next = agent.prompt("next").await.expect("the prompt completes");
     assert_eq!((next.turn_count(), next.tool_round_count()), (1, 0));
+}
+
+#[tokio::test]
+async fn resumed_calls_keep_the_order_their_whole_round_needs() {
+    let open = Arc::new(AtomicBool::new(false));
+    let running = Arc::new(AtomicUsize::new(0));
+    let overlaps = Arc::new(AtomicUsize::new(0));
+    let (active, overlapped) = (Arc::clone(&running), Arc::clone(&overlaps));
+    let device = Tool::function(
+        "device",
+        "device",
+        json!({}),
+        move |_context, _arguments| {
+            let (active, overlapped) = (Arc::clone(&active), Arc::clone(&overlapped));
+            async move {
+                overlapped.fetch_add(active.fetch_add(1, Ordering::SeqCst), Ordering::SeqCst);
+                yield_now().await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok("photo".into())
+            }
+        },
+    )
+    .expect("the tool is valid");
+    let model = ScriptedModel {
+        responses: Mutex::new([asks_for(&["ordered", "device", "device"]), answer("done")].into()),
+        requests:  Requests::default(),
+    };
+    let mut agent = Agent::builder(model, "test/model")
+        .tools([
+            counting("ordered", &Arc::default()).with_scheduling(ToolScheduling::Sequential),
+            device,
+        ])
+        .tool_middleware(Arc::new(Gate {
+            open: Arc::clone(&open),
+        }))
+        .build()
+        .expect("the agent builds");
+    agent.prompt("work").await.expect("the prompt returns");
+    open.store(true, Ordering::SeqCst);
+
+    agent
+        .resume_prompt([ToolAnswer::run("call_1"), ToolAnswer::run("call_2")])
+        .await
+        .expect("the prompt resumes");
+
+    assert_eq!(overlaps.load(Ordering::SeqCst), 0);
+}
+
+/// Cancels the prompt from inside discovery, which then fails or never ends.
+struct CancellingDiscovery {
+    armed:  Arc<AtomicBool>,
+    cancel: CancellationToken,
+    hangs:  bool,
+}
+
+#[async_trait]
+impl ToolMiddleware for CancellingDiscovery {
+    async fn discover(
+        &self,
+        context: TurnContext<'_>,
+        next: ToolDiscoveryNext<'_>,
+    ) -> Result<ToolCatalog, ToolSystemError> {
+        if !self.armed.load(Ordering::SeqCst) {
+            return next.run(context).await;
+        }
+        self.cancel.cancel();
+        if self.hangs {
+            pending::<()>().await;
+        }
+        Err(ToolSystemError::new("discovery is down"))
+    }
+}
+
+#[tokio::test]
+async fn cancelling_a_resume_during_discovery_keeps_the_answers_it_was_given() {
+    for hangs in [false, true] {
+        let fixture = Fixture::new();
+        let armed = Arc::new(AtomicBool::new(false));
+        let cancel = CancellationToken::new();
+        let mut agent = fixture
+            .builder([asks_for(&["device", "device"])])
+            .tool_middleware(Arc::new(CancellingDiscovery {
+                armed: Arc::clone(&armed),
+                cancel: cancel.clone(),
+                hangs,
+            }))
+            .build()
+            .expect("the agent builds");
+        agent.prompt("work").await.expect("the prompt returns");
+        armed.store(true, Ordering::SeqCst);
+
+        let aborted = timeout(
+            PATIENCE,
+            agent.resume_prompt_with_cancellation(
+                [
+                    ToolAnswer::outcome("call_0", ToolOutcome::success("arrived".into())),
+                    ToolAnswer::run("call_1"),
+                ],
+                &cancel,
+            ),
+        )
+        .await
+        .expect("the cancellation ends the prompt");
+
+        assert!(matches!(aborted, Err(AgentError::Aborted)), "{aborted:?}");
+        assert_eq!(results(agent.messages()), [
+            result("call_0", "arrived", false),
+            result("call_1", "Cancelled", true),
+        ]);
+    }
+}
+
+#[tokio::test]
+async fn an_interrupt_during_a_resume_is_announced_before_the_prompt_parks() {
+    let fixture = Fixture::new();
+    let control = AgentControlHandle::detached();
+    let handle = control.clone();
+    let mut agent = fixture
+        .builder([asks_for(&["device"]), answer("steered")])
+        .control_handle(control)
+        .event_projection(Arc::new(move |event: &AgentEvent| match event {
+            AgentEvent::ToolCompleted { .. } => assert!(handle.interrupt()),
+            // Steers only once it hears that the interrupt took effect.
+            AgentEvent::TurnInterrupted { .. } => assert!(handle.enqueue_steering("instead")),
+            _ => {}
+        }))
+        .build()
+        .expect("the agent builds");
+    agent.prompt("work").await.expect("the prompt returns");
+
+    let outcome = timeout(
+        PATIENCE,
+        agent.resume_prompt([ToolAnswer::outcome(
+            "call_0",
+            ToolOutcome::success("photo".into()),
+        )]),
+    )
+    .await
+    .expect("the prompt does not hang")
+    .expect("the prompt completes");
+
+    assert_eq!(outcome.text(), "steered");
 }
 
 struct RecordingCommits(Arc<Mutex<Vec<Vec<String>>>>);

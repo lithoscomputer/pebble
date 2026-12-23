@@ -912,6 +912,11 @@ impl Agent {
                     if !pending_calls.is_empty() {
                         return Ok(self.pause(pending_calls, progress));
                     }
+                    // Before the loop waits for steering: a controller may
+                    // steer only once it hears of the interrupt.
+                    if !prompt_cancel.is_cancelled() {
+                        self.emit_pending_interrupts();
+                    }
                 }
                 None
             }
@@ -1135,7 +1140,7 @@ impl Agent {
                 progress.tool_calls += calls.len();
 
                 let execution = self
-                    .execute_tools(turn, &calls, &tools, prompt_cancel, &round_cancel)
+                    .execute_tools(turn, &calls, &calls, &tools, prompt_cancel, &round_cancel)
                     .await;
                 let cancelled = prompt_cancel.is_cancelled() || round_cancel.is_cancelled();
                 let pending_calls = self.commit_round(calls, execution, cancelled)?;
@@ -1285,7 +1290,7 @@ impl Agent {
         let fired = CancellationToken::new();
         fired.cancel();
         let results: Vec<_> = self
-            .execute_tools(turn, calls, tools, &fired, &fired)
+            .execute_tools(turn, calls, calls, tools, &fired, &fired)
             .await
             .results
             .into_iter()
@@ -1326,14 +1331,28 @@ impl Agent {
             .cloned()
             .collect();
         // Discovery comes before any answer is used, so its failure leaves the
-        // round as it was and the caller can resume again.
-        let executed = if to_run.is_empty() {
-            ToolRoundExecution::from_calls(Vec::new())
-        } else {
-            let tools = self.discover_tools(turn).await?;
-            self.execute_tools(turn, &to_run, &tools, prompt_cancel, &round_cancel)
-                .await
-        };
+        // round as it was and the caller can resume again. A cancellation wins
+        // over it: the answers at hand are committed and no call runs.
+        let mut executed = ToolRoundExecution::from_calls(Vec::new());
+        if !to_run.is_empty() {
+            let discovered = tokio::select! {
+                biased;
+                () = round_cancel.cancelled() => None,
+                tools = self.discover_tools(turn) => Some(tools),
+            };
+            match discovered {
+                Some(Ok(tools)) => {
+                    // The calls that already have results still decide whether
+                    // the rest of their round may run side by side.
+                    let round = last_round(&self.messages).0;
+                    executed = self
+                        .execute_tools(turn, &to_run, &round, &tools, prompt_cancel, &round_cancel)
+                        .await;
+                }
+                Some(Err(error)) if !round_cancel.is_cancelled() => return Err(error),
+                Some(Err(_)) | None => {}
+            }
+        }
         let mut ran = executed.results.into_iter();
         let results = calls
             .iter()
@@ -1456,10 +1475,12 @@ impl Agent {
         }
     }
 
+    /// Runs `calls`, which are all or some of the calls of one `round`.
     async fn execute_tools(
         &self,
         turn: usize,
         calls: &[ToolCall],
+        round: &[ToolCall],
         tools: &ToolCatalog,
         prompt_cancel: &CancellationToken,
         round_cancel: &CancellationToken,
@@ -1471,7 +1492,7 @@ impl Agent {
         if prompt_cancel.is_cancelled() || round_cancel.is_cancelled() {
             cancel.cancel();
         }
-        let running = self.schedule_tools(turn, calls, tools, &cancel);
+        let running = self.schedule_tools(turn, calls, round, tools, &cancel);
         tokio::pin!(running);
 
         let mut prompt_cancelled = false;
@@ -1496,6 +1517,7 @@ impl Agent {
         &self,
         turn: usize,
         calls: &[ToolCall],
+        round: &[ToolCall],
         tools: &ToolCatalog,
         cancel: &CancellationToken,
     ) -> Vec<ExecutedCall> {
@@ -1518,7 +1540,7 @@ impl Agent {
             return results;
         }
 
-        let sequential = calls.iter().any(|call| {
+        let sequential = round.iter().any(|call| {
             tools
                 .find_by_name(&call.name)
                 .is_some_and(|tool| tool.scheduling() == ToolScheduling::Sequential)
@@ -1741,17 +1763,26 @@ fn cancelled_tool_result(call: &ToolCall) -> ToolResult {
     ToolOutcome::failure(ToolErrorKind::Cancelled, CANCELLED).into_result(call)
 }
 
-/// The calls that end the conversation without a result.
-fn pending_calls(messages: &[Message]) -> Vec<ToolCall> {
-    let Some(asked) = messages
+/// The calls of the tool round that ends the conversation, and the messages
+/// that hold their results.
+fn last_round(messages: &[Message]) -> (Vec<ToolCall>, &[Message]) {
+    messages
         .iter()
         .rposition(|message| message.role() != Role::Tool)
         .filter(|index| messages[*index].role() == Role::Assistant)
-    else {
-        return Vec::new();
-    };
+        .map_or((Vec::new(), &[]), |asked| {
+            (
+                tool_calls(messages[asked].content()),
+                &messages[asked + 1..],
+            )
+        })
+}
+
+/// The calls that end the conversation without a result.
+fn pending_calls(messages: &[Message]) -> Vec<ToolCall> {
+    let (mut calls, results) = last_round(messages);
     let mut answered = HashSet::new();
-    for message in &messages[asked + 1..] {
+    for message in results {
         // A result can also be plain text on a message that names its call.
         answered.extend(message.tool_call_id());
         answered.extend(message.content().iter().filter_map(|part| match part {
@@ -1759,7 +1790,6 @@ fn pending_calls(messages: &[Message]) -> Vec<ToolCall> {
             _ => None,
         }));
     }
-    let mut calls = tool_calls(messages[asked].content());
     calls.retain(|call| !answered.contains(call.id.as_str()));
     calls
 }

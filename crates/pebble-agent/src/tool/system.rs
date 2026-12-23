@@ -598,6 +598,8 @@ impl StdError for ToolSystemError {
 #[async_trait]
 pub trait ToolService: Send + Sync {
     /// Returns the unfiltered tools available for one model turn.
+    ///
+    /// Cancelling a prompt that resumes pending calls can drop this future.
     async fn discover(&self, context: TurnContext<'_>) -> StdResult<ToolCatalog, ToolSystemError>;
 
     /// Invokes one resolved tool.
