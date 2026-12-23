@@ -460,16 +460,20 @@ impl CodingRuntimeBuilder {
         // A child was placed in its tree by whoever spawned it; a root names
         // itself and starts the tree's budget.
         let depth = session_scope.depth();
-        let (open_sessions, observer, inherited_emitter) = match self.child.take() {
+        // One list for the whole tree: every session records what it touched
+        // into it, and the root's prompt report reads it.
+        let (open_sessions, observer, inherited_emitter, prompt_files) = match self.child.take() {
             Some(child) => (
                 child.open_sessions,
                 child.observer,
                 Some(child.event_emitter),
+                child.prompt_files,
             ),
             None => (
                 OpenSessions::root(self.subagents.limits()),
                 self.child_observer.take(),
                 None,
+                PromptFiles::default(),
             ),
         };
         let (emitter, pump) = open_event_pipeline(
@@ -478,12 +482,9 @@ impl CodingRuntimeBuilder {
             &session_scope,
         );
 
-        // One collector for the whole tree below this session: children report
-        // what they touched into it, and the prompt's report reads it.
-        let prompt_files = PromptFiles::default();
         let supervisor = self.subagents.is_enabled().then(|| {
             SubagentSupervisor::new(Arc::new(ChildDeps {
-                parent_files: prompt_files.clone(),
+                prompt_files: prompt_files.clone(),
                 client: self.client.clone(),
                 model_selector: model.handle.to_string(),
                 profile: Arc::clone(&profile),

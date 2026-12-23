@@ -26,7 +26,7 @@ Options:
           [default: read-write]
 
       --timeout <DURATION>
-          End the prompt after this long, for example 30s, 10m, or 1h
+          Ask for a final answer after this long, for example 30s, 10m, or 1h. The answer gets up to a minute more
 
       --instructions <TEXT>
           Extra instructions added to the system prompt

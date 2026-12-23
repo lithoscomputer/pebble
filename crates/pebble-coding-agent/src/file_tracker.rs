@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::mem;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use lithos_llm::types::{ToolCall, ToolResult};
@@ -35,14 +36,14 @@ pub(crate) struct FileTracker {
     files: BTreeMap<String, FileOps>,
 }
 
-/// The files one prompt wrote or edited, across a session and its children.
+/// The files a session tree wrote or edited since the last prompt report.
 ///
 /// Where [`FileTracker`] outlives prompts and exists for compaction, this is
-/// the prompt's own answer to "what did that change?", reset when a prompt
-/// begins and read into its report when it ends. It is shared between a
-/// session's conversation and the supervisor of its children: a child that
-/// finishes a turn adds what it touched, so a parent's report covers the whole
-/// tree. Cheap to clone; every clone reads and writes the same list.
+/// the report's answer to "what did that change?". Every session of a tree
+/// records into the same list as its tool results are committed, and a report
+/// takes what is there. A background child may outlive the prompt that started
+/// it, so what it writes between two prompts waits for the next report. Cheap
+/// to clone; every clone reads and writes the same list.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PromptFiles(Arc<Mutex<PromptFilesState>>);
 
@@ -66,17 +67,11 @@ impl PromptFiles {
         }
     }
 
-    /// Forgets everything, at the start of a prompt.
-    pub(crate) fn reset(&self) {
+    /// Takes the paths touched since the last call, in touch order, and the
+    /// most recent one.
+    pub(crate) fn take(&self) -> (Vec<String>, Option<String>) {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        state.touched.clear();
-        state.last = None;
-    }
-
-    /// The paths touched so far, in touch order, and the most recent one.
-    pub(crate) fn snapshot(&self) -> (Vec<String>, Option<String>) {
-        let state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        (state.touched.clone(), state.last.clone())
+        (mem::take(&mut state.touched), state.last.take())
     }
 }
 

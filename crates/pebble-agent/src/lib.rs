@@ -49,6 +49,7 @@ mod control;
 mod conversation;
 mod error;
 mod event;
+mod limit;
 mod model;
 mod stream;
 mod tool;
@@ -64,6 +65,7 @@ pub use self::control::{
 pub use self::conversation::{ConversationProjection, RoundProgress};
 pub use self::error::{AgentBuildError, AgentError, Result};
 pub use self::event::{AgentEvent, EventProjection, FirstOutputKind};
+pub use self::limit::PromptLimit;
 pub use self::model::ModelService;
 pub use self::tool::{
     Tool, ToolArtifact, ToolCallNext, ToolCallRequest, ToolCatalog, ToolContext, ToolDescriptor,

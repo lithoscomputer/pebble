@@ -43,7 +43,7 @@ use std::time::Duration;
 
 use futures_util::future::join_all;
 use lithos_llm::Client;
-use pebble_agent::AgentControlHandle;
+use pebble_agent::{AgentControlHandle, PromptLimit};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::{Instant, timeout_at};
@@ -357,6 +357,7 @@ fn build_child(
             parent,
             open_sessions: Arc::clone(&deps.open_sessions),
             observer: deps.observer.clone(),
+            prompt_files: deps.prompt_files.clone(),
         });
     for (id, tool) in &deps.tool_replacements {
         if tool.is_inheritable() {
@@ -389,9 +390,9 @@ fn build_child(
 /// human-input provider, which is why a child can never ask a person a
 /// question.
 pub(crate) struct ChildDeps {
-    /// Where a child reports the files each of its turns touched, so the
-    /// parent's prompt report covers the tree.
-    pub(crate) parent_files:      PromptFiles,
+    /// Where every session of the tree records the files it touched, so the
+    /// root's prompt report covers the tree.
+    pub(crate) prompt_files:      PromptFiles,
     pub(crate) client:            Client,
     pub(crate) model_selector:    String,
     pub(crate) profile:           Arc<dyn AgentProfile>,
@@ -426,6 +427,8 @@ pub(crate) struct ChildIdentity {
     /// What sees this child's own children as they are built, inherited
     /// from the root for the crate's own tests.
     pub(crate) observer:      Option<ChildObserver>,
+    /// The tree's list of touched files.
+    pub(crate) prompt_files:  PromptFiles,
 }
 
 /// Where a supervisor sends its child-lifecycle events.
@@ -436,7 +439,8 @@ pub(crate) type SubagentEventCallback = Arc<dyn Fn(CodingEvent) + Send + Sync>;
 pub(crate) struct SubagentResult {
     /// The child's final answer.
     pub(crate) output:     String,
-    /// Whether the turn succeeded.
+    /// Whether the turn succeeded. A child stopped at a limit did not, although
+    /// it has an answer.
     pub(crate) success:    bool,
     /// How many turns the child spent on it.
     pub(crate) turns_used: usize,
@@ -479,6 +483,17 @@ fn format_parent_notification_batch(notifications: &[SubagentParentNotification]
         })
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+/// The output of a child that a limit stopped: which one, then its wrap-up
+/// answer.
+///
+/// Model-visible API: the parent reads it in place of a finished answer.
+fn stopped_at_limit(limit: PromptLimit, answer: &str) -> String {
+    format!(
+        "The agent reached its {limit} and was stopped before it finished. Its last answer:\n\n\
+         {answer}"
+    )
 }
 
 /// Escapes the five characters that would otherwise close the envelope early.
@@ -897,8 +912,6 @@ struct SubagentHandle {
     state:                 Weak<Mutex<SupervisorState>>,
     event_callback:        Arc<RwLock<Option<SubagentEventCallback>>>,
     notifications_changed: Arc<watch::Sender<u64>>,
-    /// The parent prompt's file collector, fed after every child turn.
-    parent_files:          PromptFiles,
     agent_id:              String,
     depth:                 usize,
 }
@@ -1048,7 +1061,9 @@ async fn run_subagent_session(
         loop {
             let result = session
                 .prompt(CodingInput::text(&prompt).with_source(InputSource::Agent))
-                .await
+                .await;
+            let limit = session.last_prompt_limit();
+            let result = result
                 .and_then(|output| {
                     output.ok_or_else(|| {
                         Error::InvalidState(
@@ -1057,18 +1072,17 @@ async fn run_subagent_session(
                     })
                 })
                 .map(|output| SubagentResult {
-                    output,
-                    success: true,
+                    success:    limit.is_none(),
+                    output:     match limit {
+                        Some(limit) => stopped_at_limit(limit, &output),
+                        None => output,
+                    },
                     turns_used: session
                         .history()
                         .turns()
                         .len()
                         .saturating_sub(generation_start_turns),
                 });
-            // What the child touched belongs to the parent prompt that is
-            // waiting on it, so the parent's report covers the whole tree.
-            let (touched, _) = session.last_prompt_files();
-            handle.parent_files.record(touched);
             let reusable =
                 session.state() == CodingAgentState::Idle && !session.cancel_token().is_cancelled();
             match handle.commit_turn_result(generation, &result, reusable) {
@@ -1176,7 +1190,6 @@ impl SubagentSupervisor {
             state: Arc::downgrade(&self.state),
             event_callback: Arc::clone(&self.event_callback),
             notifications_changed: Arc::clone(&self.notifications_changed),
-            parent_files: self.deps.parent_files.clone(),
             agent_id,
             depth,
         }

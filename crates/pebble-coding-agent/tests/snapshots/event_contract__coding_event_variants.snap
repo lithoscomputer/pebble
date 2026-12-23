@@ -210,6 +210,20 @@ expression: render(&every_variant())
   },
   "LoopDetected",
   {
+    "LimitReached": {
+      "limit": {
+        "tool_rounds": {
+          "max": 3
+        }
+      }
+    }
+  },
+  {
+    "LimitReached": {
+      "limit": "wall_clock"
+    }
+  },
+  {
     "ToolRoundsExhausted": {
       "limit": 3
     }

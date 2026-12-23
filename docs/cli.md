@@ -37,7 +37,9 @@ The permission level is an application policy, not an operating-system sandbox.
 prompt goes in, the tools the model asks for run, and the final answer comes
 out on standard output. Events are rendered to standard error as they happen,
 and the exit status says how the prompt ended: `0` for an answer, `1` for a
-failure, `130` when the prompt was interrupted or ran out of time.
+failure, `130` when the prompt was interrupted or ran out of time. A prompt that
+runs out of `--timeout` gets up to a minute more to answer with what it has, and
+that answer still comes out on standard output.
 
 ```sh
 pebble exec "add a --dry-run flag to bin/deploy"
