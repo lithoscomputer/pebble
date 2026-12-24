@@ -2161,6 +2161,11 @@ impl CodingAgent {
     fn report(&self, result: Result<Option<String>, Error>, totals: RouteTotals) -> PromptReport {
         let mut files_touched = totals.files_touched;
         files_touched.sort();
+        // A closed session refuses a prompt before it can reach a limit.
+        let limit = match &result {
+            Err(Error::SessionClosed) => None,
+            Ok(_) | Err(_) => self.inner.last_prompt_limit(),
+        };
         PromptReport {
             result: result.map(|text| PromptOutput {
                 text,
@@ -2172,7 +2177,7 @@ impl CodingAgent {
             last_file_touched: totals.last_file_touched,
             route: self.inner.route(),
             compactions: totals.compactions,
-            limit: self.inner.last_prompt_limit(),
+            limit,
         }
     }
 

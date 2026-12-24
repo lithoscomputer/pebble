@@ -1180,11 +1180,14 @@ impl CodingRuntime {
         start: PromptStart,
         cancel: Option<&CancellationToken>,
     ) -> Result<Option<String>> {
-        self.conversation()
-            .begin_prompt(matches!(start, PromptStart::Continue));
         if self.state.current() == CodingAgentState::Closed {
+            // The refused prompt used nothing. What the last one had left stays
+            // for a record.
+            self.conversation().totals = PromptTotals::default();
             return Err(Error::SessionClosed);
         }
+        self.conversation()
+            .begin_prompt(matches!(start, PromptStart::Continue));
 
         let mut operation_guard = OperationGuard::new(self);
         // A child of the terminal token, so a shutdown ends the prompt too.

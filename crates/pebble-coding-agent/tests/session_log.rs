@@ -562,6 +562,41 @@ async fn a_takeover_without_time_left_asks_for_the_wrap_up_at_once() {
     shut_down(agent).await;
 }
 
+/// A closed session refuses to go on, and its record still says where the
+/// prompt stopped.
+#[tokio::test(start_paused = true)]
+async fn a_closed_session_keeps_what_its_prompt_used() {
+    let (session_id, whole) = log_of_a_missed_wrap_up().await;
+    let record = SessionRecord::from_log(&session_id, whole).expect("the log opened the session");
+    let (client, _) = scripted_client(Vec::new());
+    let mut agent = resume(client, record)
+        .build()
+        .await
+        .expect("the record resumes");
+    agent
+        .shutdown(ShutdownReason::Completed)
+        .await
+        .expect("the agent shuts down");
+    let before = agent.to_record();
+    assert_eq!(before.time_used_ms, Some(60_000));
+
+    let continued = agent.continue_prompt().await;
+    sleep(Duration::from_secs(1_000)).await;
+    let after_continuing = agent.to_record();
+    let prompted = agent.prompt("go on").await;
+    sleep(Duration::from_secs(1_000)).await;
+    let after_prompting = agent.to_record();
+
+    for report in [continued, prompted] {
+        assert!(matches!(report.result, Err(Error::SessionClosed)));
+        assert_eq!(report.limit, None, "a refused prompt reaches no limit");
+    }
+    for after in [after_continuing, after_prompting] {
+        assert_eq!(after.time_used_ms, before.time_used_ms);
+        assert_eq!(after.wrap_up, before.wrap_up);
+    }
+}
+
 /// The record's messages at the precision they are stored with.
 fn stored(record: &SessionRecord) -> Vec<StoredMessage> {
     let json = serde_json::to_string(&record.messages).expect("the messages serialize");
