@@ -1831,16 +1831,20 @@ impl Agent {
                 .is_some_and(|tool| tool.scheduling() == ToolScheduling::ExclusiveRound)
         });
         if let Some(exclusive) = exclusive {
-            let mut results = Vec::with_capacity(calls.len());
-            for call in calls {
-                if call.id == exclusive.id {
-                    results.push(self.execute_tool(turn, call, tools, cancel).await);
-                } else {
-                    results.push(
-                        self.answer_without_running(call, cancel)
-                            .unwrap_or_else(|| self.refuse_exclusive_peer(call)),
-                    );
-                }
+            // The other calls get their answers first. If the process stops
+            // while the exclusive call runs, none is left for a successor to
+            // run.
+            let mut results: Vec<_> = calls
+                .iter()
+                .filter(|call| call.id != exclusive.id)
+                .map(|call| {
+                    self.answer_without_running(call, cancel)
+                        .unwrap_or_else(|| self.refuse_exclusive_peer(call))
+                })
+                .collect();
+            if let Some(index) = calls.iter().position(|call| call.id == exclusive.id) {
+                let call = &calls[index];
+                results.insert(index, self.execute_tool(turn, call, tools, cancel).await);
             }
             return results;
         }
@@ -1907,17 +1911,31 @@ impl Agent {
 
     /// Settles a call that must not start: one a previous process already
     /// started, or one that finds its round cancelled. The latter publishes
-    /// nothing, because there was no execution to report.
+    /// nothing, because there was no execution to report, unless a previous
+    /// process published its start.
     fn answer_without_running(
         &self,
         call: &ToolCall,
         cancel: &CancellationToken,
     ) -> Option<ExecutedCall> {
         self.answer_from_progress(call).or_else(|| {
-            cancel
-                .is_cancelled()
-                .then(|| ExecutedCall::completed(cancelled_tool_result(call)))
+            cancel.is_cancelled().then(|| {
+                if self.is_awaiting_approval(call) {
+                    let outcome = ToolOutcome::failure(ToolErrorKind::Cancelled, CANCELLED);
+                    self.complete_tool(call, outcome, None)
+                } else {
+                    ExecutedCall::completed(cancelled_tool_result(call))
+                }
+            })
         })
+    }
+
+    /// Whether a previous process stopped while `call` waited for approval.
+    /// Its start was published, although its tool did not run.
+    fn is_awaiting_approval(&self, call: &ToolCall) -> bool {
+        self.round_progress
+            .as_ref()
+            .is_some_and(|progress| progress.is_awaiting_approval(&call.id))
     }
 
     /// Settles a call that a previous process already started, without running
@@ -1961,7 +1979,9 @@ impl Agent {
         if let Some(projection) = &self.conversation {
             projection.tool_call_started(call);
         }
-        self.emit(AgentEvent::ToolStarted { call: call.clone() });
+        if !self.is_awaiting_approval(call) {
+            self.emit(AgentEvent::ToolStarted { call: call.clone() });
+        }
     }
 
     fn complete_tool(
@@ -2644,9 +2664,10 @@ mod tests {
         let calls = ["done", "lost", "unstarted"]
             .map(|id| ContentPart::ToolCall(ToolCall::function(id, "inspect", json!({}))));
         let progress = RoundProgress {
-            started: vec!["done".to_owned(), "lost".to_owned()],
-            pending: Vec::new(),
-            results: vec![ToolResult {
+            started:           vec!["done".to_owned(), "lost".to_owned()],
+            pending:           Vec::new(),
+            awaiting_approval: Vec::new(),
+            results:           vec![ToolResult {
                 tool_call_id: "done".to_owned(),
                 name:         Some("inspect".to_owned()),
                 content:      vec![ContentPart::Text {
@@ -3552,11 +3573,32 @@ mod tests {
         .build()
         .expect("the agent builds");
 
+        let mut events = agent.subscribe();
+
         agent.prompt("work").await.expect("the prompt succeeds");
 
         assert_eq!(
             *executions.lock().expect("the execution lock is healthy"),
             ["question"]
+        );
+        let order: Vec<_> = drained(&mut events)
+            .into_iter()
+            .filter_map(|event| match event {
+                AgentEvent::ToolStarted { call } => Some(("start", call.id)),
+                AgentEvent::ToolCompleted { result, .. } => Some(("end", result.tool_call_id)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            order,
+            [
+                ("start", "call_2"),
+                ("end", "call_2"),
+                ("start", "call_1"),
+                ("end", "call_1")
+            ]
+            .map(|(step, id)| (step, id.to_owned())),
+            "the peer is answered before the question runs"
         );
         let ContentPart::ToolResult(result) = &agent.messages()[2].content()[1] else {
             panic!("the peer call has a result");

@@ -114,6 +114,14 @@ pub enum SessionCommit {
         /// The call's identifier.
         tool_call_id: String,
     },
+    /// A tool call that started waits for approval, so its tool has not run.
+    ///
+    /// Another [`ToolStarted`](Self::ToolStarted) follows when it is approved
+    /// or denied.
+    ToolApprovalRequested {
+        /// The call's identifier.
+        tool_call_id: String,
+    },
     /// A tool call of the last assistant turn completed.
     ///
     /// The results reach the conversation together, as one
@@ -184,7 +192,12 @@ impl SessionRecord {
             }
             (SessionCommit::ToolStarted { tool_call_id }, Some(record)) => {
                 if let Some(progress) = &mut record.round_progress {
-                    progress.started.push(tool_call_id);
+                    progress.start(&tool_call_id);
+                }
+            }
+            (SessionCommit::ToolApprovalRequested { tool_call_id }, Some(record)) => {
+                if let Some(progress) = &mut record.round_progress {
+                    progress.await_approval(&tool_call_id);
                 }
             }
             (SessionCommit::ToolCompleted { result }, Some(record)) => {
