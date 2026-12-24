@@ -49,6 +49,7 @@ mod runtime;
 #[cfg(feature = "sandbox-driver")]
 pub mod sandbox_driver;
 pub mod search;
+mod session_log;
 mod skills;
 pub mod state;
 pub mod steering;
@@ -74,7 +75,7 @@ mod readme {}
 #[doc = include_str!("../../../docs/embedding.md")]
 mod embedding_guide {}
 
-pub use pebble_agent::{SessionId, SessionScope};
+pub use pebble_agent::{PromptLimit, SessionId, SessionScope};
 
 pub use self::coding_agent::{
     CodingAgent, CodingAgentBuildError, CodingAgentBuilder, CodingAgentControlHandle,

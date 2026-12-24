@@ -68,6 +68,41 @@ impl fmt::Display for ToolCategory {
     }
 }
 
+/// How a request to approve one tool call ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ToolApprovalOutcome {
+    /// The approval service let the call go on.
+    Allowed,
+    /// The approval service refused the call.
+    Denied {
+        /// The explanation returned to the model.
+        reason: String,
+    },
+    /// The call was cancelled before a decision took effect. It did not run.
+    Cancelled,
+    /// The approval service failed, which ends the prompt. The call did not
+    /// run.
+    Failed {
+        /// The failure rendered for a human.
+        message: String,
+    },
+}
+
+impl ToolApprovalOutcome {
+    /// The wire spelling of this outcome's status.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Allowed => "allowed",
+            Self::Denied { .. } => "denied",
+            Self::Cancelled => "cancelled",
+            Self::Failed { .. } => "failed",
+        }
+    }
+}
+
 /// One tool as advertised to an observer of the session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolSummary {

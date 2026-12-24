@@ -1093,6 +1093,22 @@
       }
     },
     {
+      "scenario_id": "exec_times_out_a_hung_model/2",
+      "namespace": "exec_times_out_a_hung_model",
+      "matcher": {
+        "endpoint": "responses",
+        "input_contains": "reached the time limit"
+      },
+      "script": {
+        "kind": "success",
+        "usage": {
+          "input_tokens": 10,
+          "output_tokens": 5
+        },
+        "response_text": "I ran out of time."
+      }
+    },
+    {
       "scenario_id": "exec_replays_a_broken_stream/1",
       "namespace": "exec_replays_a_broken_stream",
       "matcher": {

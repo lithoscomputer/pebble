@@ -12,8 +12,8 @@ use lithos_llm::types::{
     ContentPart, Error as LlmError, ReasoningEffort, RequestBuildError, Speed,
 };
 use pebble_agent::{
-    AgentControlHandle, AgentPendingInput, CompletionLease, QueueOutcome, ToolMiddleware,
-    UserMessage,
+    AgentControlHandle, AgentPendingInput, CompletionLease, PromptLimit, QueueOutcome,
+    ToolMiddleware, UserMessage,
 };
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
@@ -39,6 +39,7 @@ use crate::runtime::{
     actor_from_attribution, input_message, steering_message,
 };
 use crate::search::seam::SearchProvider;
+use crate::session_log::SessionLog;
 use crate::skills::SkillExpansion;
 use crate::subagent::SubagentOptions;
 use crate::tool::{RegisteredTool, ToolEnvProvider, ToolRegistrationError};
@@ -221,7 +222,7 @@ impl RouteTotals {
         self.timing.inference = self.timing.inference.saturating_add(timing.inference);
         self.timing.tool = self.timing.tool.saturating_add(timing.tool);
         self.compactions.extend(runtime.last_prompt_compactions());
-        let (touched, last) = runtime.last_prompt_files();
+        let (touched, last) = runtime.take_files_touched();
         for path in touched {
             if !self.files_touched.contains(&path) {
                 self.files_touched.push(path);
@@ -261,7 +262,7 @@ fn continuation_of(record: &SessionRecord, committed_output: bool) -> FailoverCo
 }
 
 /// A duration in whole milliseconds, as the events carry time.
-fn millis(duration: Duration) -> u64 {
+pub(crate) fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
@@ -498,7 +499,8 @@ pub struct PromptReport {
     pub timing:            PromptTiming,
     /// Every file this prompt wrote or edited, sorted, each once: this
     /// session's successful `write_file`, `edit_file`, and `apply_patch`
-    /// calls and those of the children it ran. A patch's paths come from the
+    /// calls and those of its children. What a background child writes between
+    /// two prompts is on the later one's report. A patch's paths come from the
     /// parsed patch; a moved file is recorded at its destination. Deletions
     /// are not recorded.
     pub files_touched:     Vec<String>,
@@ -513,6 +515,11 @@ pub struct PromptReport {
     /// session's own: a child's compactions are not listed, and a manual
     /// `compact` between prompts belongs to no prompt.
     pub compactions:       Vec<CompactionAccount>,
+    /// The limit the prompt reached before the model had answered, when it
+    /// reached one. With an output in `result`, that output is the wrap-up
+    /// answer: the model could call no more tools and may have left work
+    /// undone.
+    pub limit:             Option<PromptLimit>,
 }
 
 /// The final output of a successful prompt.
@@ -890,6 +897,20 @@ impl CodingAgentBuilder {
     /// closes the tree and fails the operation that observed it.
     pub fn event_sink(mut self, sink: Arc<dyn EventSink>) -> Self {
         self.inner = self.inner.event_sink(sink);
+        self
+    }
+
+    /// Logs each commit of the session tree's conversations durably, so that
+    /// another process can take over a prompt this one did not finish.
+    ///
+    /// Rebuild the session with [`SessionRecord::from_log`], then
+    /// [`resume`](CodingAgent::resume) it and call
+    /// [`continue_prompt`](CodingAgent::continue_prompt). A refusal closes the
+    /// tree, as it does for [`event_sink`](Self::event_sink), and
+    /// [`event_sink_timeout`](Self::event_sink_timeout) bounds each append.
+    /// Reinstall the log when resuming.
+    pub fn session_log(mut self, log: Arc<dyn SessionLog>) -> Self {
+        self.inner = self.inner.session_log(log);
         self
     }
 
@@ -1892,6 +1913,24 @@ impl CodingAgent {
     /// completion as [`prompt`](Self::prompt) would. The report is the same
     /// report `prompt` gives.
     ///
+    /// A record rebuilt with [`SessionRecord::from_log`] may also stop in the
+    /// middle of a tool round. The round is finished first: a call that
+    /// completed keeps its result, a call that never started runs now, and a
+    /// call that started without completing is not run again. The model is
+    /// told that its result was lost. [`prompt`](Self::prompt) closes such a
+    /// round too, but answers the calls that never started as `Cancelled`.
+    ///
+    /// A prompt that stopped after it reached a limit, but before its wrap-up
+    /// answer, is asked for that answer only: it can call no tool, and the
+    /// calls of an open round that never started are answered as `Cancelled`.
+    /// Any other prompt starts its count of model turns and tool rounds over.
+    ///
+    /// Under a wall-clock timeout, the prompt has the time it had left. The
+    /// time it ran before counts, in this process or another, and the time in
+    /// between does not. The same goes for the seconds a wrap-up gets: when
+    /// they are used up, this fails with
+    /// [`InterruptReason::WallClockTimeout`](crate::InterruptReason::WallClockTimeout).
+    ///
     /// A resumed agent loads memory, discovers skills, and builds its system
     /// prompt for the model it runs on before this call, so a handoff to
     /// another model asks that model with a prompt written for it.
@@ -1903,8 +1942,8 @@ impl CodingAgent {
     ///
     /// The report contains [`Error::Agent`] carrying
     /// [`AgentError::NothingToContinue`](pebble_agent::AgentError::NothingToContinue)
-    /// when the history is empty or ends with the model's own turn, and
-    /// otherwise the failures `prompt` reports.
+    /// when the history is empty or ends with the model's own turn and no open
+    /// round, and otherwise the failures `prompt` reports.
     pub async fn continue_prompt(&mut self) -> PromptReport {
         self.continue_inner(None).await
     }
@@ -2054,6 +2093,11 @@ impl CodingAgent {
         // not to the runtime that happened to hold them.
         let pending = self.control.target().session.take_pending_input();
         let mut record = self.inner.to_record();
+        // The next route starts its own budgets, unless the prompt was wrapping
+        // up: then only the answer is left, in the time that is left.
+        if record.wrap_up.is_none() {
+            record.time_used_ms = None;
+        }
         let continuation = continuation_of(&record, committed_output);
         let _ = self.inner.shutdown(ShutdownReason::Error).await;
         // The close is in the stream now; the replacement numbers past it.
@@ -2117,6 +2161,11 @@ impl CodingAgent {
     fn report(&self, result: Result<Option<String>, Error>, totals: RouteTotals) -> PromptReport {
         let mut files_touched = totals.files_touched;
         files_touched.sort();
+        // A closed session refuses a prompt before it can reach a limit.
+        let limit = match &result {
+            Err(Error::SessionClosed) => None,
+            Ok(_) | Err(_) => self.inner.last_prompt_limit(),
+        };
         PromptReport {
             result: result.map(|text| PromptOutput {
                 text,
@@ -2128,6 +2177,7 @@ impl CodingAgent {
             last_file_touched: totals.last_file_touched,
             route: self.inner.route(),
             compactions: totals.compactions,
+            limit,
         }
     }
 
@@ -2326,7 +2376,8 @@ impl CodingAgent {
     ///
     /// Take records between prompts, after the prompt's event barrier has
     /// committed the same conversation. Restore one with
-    /// [`CodingAgent::resume`].
+    /// [`CodingAgent::resume`]. To keep a prompt that has not finished,
+    /// install a [`session_log`](CodingAgentBuilder::session_log).
     #[must_use]
     pub fn to_record(&self) -> SessionRecord {
         self.inner.to_record()

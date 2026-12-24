@@ -63,7 +63,8 @@ provider priced every response, a `Cost` with its source. The cost is `None`
 rather than a subtotal when a response that used tokens had no price. A
 dropped prompt future cannot return a report. The report also names every file
 the prompt wrote or edited (`files_touched`, sorted, the children's work
-included, deletions left out), the one it touched last, and the
+included, deletions left out; what a background child writes between two prompts
+is on the later report), the one it touched last, and the
 `provider/model` route it ended on. Its `compactions` list each compaction the
 prompt performed, in order, as a `CompactionAccount` with the facts the
 `Message::Compaction` turn records and the summary call's usage: a breakdown of
@@ -79,6 +80,75 @@ An agent resumed from that record, on the recorded model or on another one
 through `ResumeMode::UseModel`, is asked again on the history as it stands and
 repeats no tool effect. A history that ends with the model's own answer has
 nothing to continue, and the report says so.
+
+### Take over a prompt in another process
+
+A record is taken between prompts, so on its own it loses the prompt under way
+when a process stops. `CodingAgentBuilder::session_log` installs a
+`pebble_coding_agent::state::SessionLog`, which receives an entry each time a
+conversation in the session tree changes: the session opened, turns were
+committed, compaction replaced the history, a tool call started, a tool call
+completed. Another process reads the entries back in order and carries on:
+
+```rust,no_run
+use std::sync::Arc;
+
+use lithos_llm::Client;
+use pebble_coding_agent::environment::Environment;
+use pebble_coding_agent::state::{SessionLog, SessionLogEntry, SessionRecord};
+use pebble_coding_agent::{CodingAgent, ResumeMode, SessionId};
+
+async fn take_over(
+    client: Client,
+    environment: Arc<dyn Environment>,
+    log: Arc<dyn SessionLog>,
+    session_id: &SessionId,
+    entries: Vec<SessionLogEntry>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let record = SessionRecord::from_log(session_id, entries)
+        .ok_or("the log never opened this session")?;
+    let mut agent = CodingAgent::resume(client, environment, record, ResumeMode::RecordedModel)
+        .session_log(log)
+        .build()
+        .await?;
+    let report = agent.continue_prompt().await;
+    println!("{:?}", report.result?.text);
+    Ok(())
+}
+```
+
+If the first process stopped in the middle of a tool round, `continue_prompt`
+finishes the round before it asks the model again. A call that completed keeps
+its result. A call that never started runs. A call that started without
+completing is not run again, and the model is told that its result was lost.
+The record's `round_progress` holds these facts, so an application that knows
+what became of a call can add its result there, or drop the call from `started`
+to have it run, before it resumes. `prompt` closes the open round too, and
+answers the calls that never started as `Cancelled`.
+
+If the first process stopped after the prompt was asked to wrap up, the
+record's `wrap_up` names the limit, and `continue_prompt` asks only for the
+wrap-up answer, with tool calls ruled out. A call that never started is
+answered as `Cancelled`. A prompt that had not been asked to wrap up starts its
+count of model turns and tool rounds over.
+
+Time does not start over. Under a wall-clock timeout, the prompt has the time it
+had left, and so does a wrap-up. The time between the two processes does not
+count. The record's `time_used_ms` holds what counts, measured up to the last
+log entry. Entries are written when a turn is committed and when a tool call
+starts or completes, so what is missing is the wait that was cut short, such as
+one model response with its retries, or one tool call. The next process gets
+that time again. An application that wants to count it adds it to `time_used_ms`
+before it resumes. When the time for the wrap-up is used up too,
+`continue_prompt` fails with
+`Error::Interrupted(InterruptReason::WallClockTimeout)`.
+
+Three things stay with the application. It makes sure that the first process
+has stopped before another takes over, because nothing in Pebble keeps two from
+running one session. It resumes subagents itself or lets them go: their entries
+are in the log under their own session IDs, and the parent's call that was
+waiting for one is a call whose result was lost. And it keeps queued steering
+and follow-ups, which reach the log only once they are committed.
 
 ### Model Context Protocol (MCP) servers
 
@@ -269,7 +339,8 @@ An answer that stops at the model's output limit is not replayed: the same
 request would stop at the same place. Pebble keeps the answer as far as it got,
 emits an `output_limit` warning, and asks the model once, in a user turn the
 event stream attributes to the agent, to continue from where it stopped. A
-second cut in the same prompt is reported and left as it stands. A tool call
+second cut in the same prompt is reported and left as it stands, and so is a cut
+in a wrap-up answer. A tool call
 the limit cut short never reaches pebble: `lithos-llm` drops it and reports a
 `truncated_tool_call` warning, which pebble passes on as a `Warning` event.
 
@@ -277,20 +348,42 @@ the limit cut short never reaches pebble: `lithos-llm` drops it and reports a
 
 `CodingAgentOptions::with_max_tool_rounds` bounds how many tool rounds one
 prompt may run, where a round is one model turn that asks for tools plus the
-execution of those calls. Without it there is no limit. Once the rounds are
-spent the model is still asked for its answer; a turn that asks for tools
-instead ends the prompt with `Error::ToolRoundsExhausted`, its calls recorded
-as `Cancelled` without running and a `ToolRoundsExhausted` event on the stream.
-The agent stays open and the next prompt gets a fresh budget. A workflow that
-runs an agent to reach a decision uses this to cap the cost of one decision and
-to fall back to a default when the agent does not reach one.
+execution of those calls. `with_max_turns` bounds model responses instead, and
+`with_wall_clock_timeout` bounds time. None is set by default. They count
+different things and may be set together; the first one reached applies. The next
+prompt gets fresh budgets.
 
-`CodingAgentOptions::with_max_turns` bounds model responses instead. A prompt
-that has used its turns and would ask the model again ends with
-`Error::Interrupted(InterruptReason::TurnLimit)` at the boundary a wall-clock
-timeout uses: every tool call the last turn made has its result. The two
-budgets count different things and may be set together; whichever is reached
-first ends the prompt, with its own error.
+A prompt that reaches one of them wraps up. The stream carries a `LimitReached`
+event, a user turn it attributes to the agent tells the model why, and the model
+is asked for its answer one last time, with tool calls ruled out. That answer is
+the prompt's output, and `PromptReport::limit` names the limit. Check it before
+treating the output as finished work: the model was stopped, and says in the
+answer what it left undone. A workflow that runs an agent to reach a decision
+uses a budget to cap the cost of one decision, and `limit` to fall back to a
+default.
+
+The wrap-up request comes on top of the budget. A prompt with
+`with_max_turns(5)` makes up to six model requests, and one that runs out of
+time gets up to 60 more seconds for its answer. Fallback routes share those
+seconds: a route that takes over a wrap-up has only the time the prompt has
+left. A route that takes over before any limit was reached starts with fresh
+budgets. When the time runs out, the round in progress is cancelled first and
+every tool call in it gets its result; an answer that is already in stands as it
+is.
+
+The prompt fails when the wrap-up produces no answer, which includes a response
+without text. A model that asks for tools anyway, which some providers cannot
+prevent, has those calls recorded as `Cancelled` without running. The error
+names the limit: `Error::ToolRoundsExhausted`,
+`Error::Interrupted(InterruptReason::TurnLimit)`, or
+`Error::Interrupted(InterruptReason::WallClockTimeout)`, which is also how a
+wrap-up that takes too long ends. The agent stays open either way. If the
+wrap-up request itself failed, `continue_prompt` asks for the answer again, in
+the time that was left and still without tools. For any prompt it continues, the
+time while the prompt was stopped does not count.
+
+A subagent works under the same budgets. When one stops at a limit, its parent is
+told that it did not succeed, which limit it reached, and what it answered.
 
 Applications use `lithos-llm` directly to build clients and use its public
 model types. The Pebble packages do not re-export their dependencies.
@@ -372,6 +465,21 @@ finishing a prompt both wait for their events to reach the sink. Use
 `CodingAgent::flush_events` for an explicit durability boundary and
 `CodingAgent::committed_event_seq` to read its committed cursor.
 
+Events are for views and accounts; they do not hold enough to rebuild a
+conversation. A `SessionLog` does, and it is written by the same writer, in
+order with the events and under the same limits: a refused or slow append
+closes the tree as a refused event does. With a log installed, each tool call
+also waits for its start to be durable before it takes effect. Entries hold
+tool output and provider reasoning as the model sees them, without the
+redaction events get, so store the log with the care a session record needs.
+See [taking over a prompt](#take-over-a-prompt-in-another-process).
+
+A tool call's completion event is written before its result is logged, so every
+call that a view saw start is also seen to end, across a takeover too. When a
+process stops between the two writes, the next one reports the result as lost
+and publishes a second completion for the same call. The later one is what the
+model was told.
+
 ### Tool permissions
 
 **Tool middleware, if the agent should not do everything.** Pebble installs no
@@ -403,6 +511,20 @@ set at creation or restored from its record; spawned children derive theirs from
 the parent. Applications use `agent.session()` to read it.
 
 For a custom policy or approval flow, install `PermissionMiddleware` directly. `CodingAgentOptions::with_recorded_permission_level` records metadata only; it does not enforce permissions. Add a `ToolApprovalService` with `PermissionMiddleware::with_approval` when calls that are not auto-approved should remain visible and ask for approval. Without an approval service, those tools are hidden and direct attempts are denied.
+
+Each approval is on the event stream. `ToolApprovalRequested` names the call and
+the access category of its tool; the arguments are in the `ToolCallStarted`
+before it. `ToolApprovalResolved` says how it ended: `Allowed`, `Denied` with
+the reason, `Cancelled`, or `Failed` when the service itself failed. The event
+sink accepts the request before the service is asked, and the outcome before an
+allowed call runs. If the sink refuses either one, the prompt ends and the tool
+does not run. Show open approvals from these events: a request with no outcome
+for the same session and call is still waiting, or was open when the process
+stopped.
+
+A `ToolApprovalService` receives the call's cancellation token as
+`request.cancellation()` and should return soon after it fires. Whatever it
+returns then is recorded as `Cancelled`, and the tool does not run.
 
 ### Optional application services
 
@@ -529,6 +651,83 @@ The public verbs are `prompt`, `steer`, `follow_up`, `abort`, and
 exposing mutable agent state. Its control handle can also close the agent and
 clone or drain pending steering and follow-ups.
 
+### Calls answered outside the process
+
+A tool can run somewhere else, such as in the user's browser, and a person can
+take hours to answer. The prompt does not have to wait. A `ToolService` or a
+`ToolMiddleware` returns `ToolOutcome::pending()` for such a call, the other
+calls of the round finish, and `prompt` returns with the call in
+`PromptOutcome::pending_calls`. The process can then end.
+
+The messages show which calls are pending, so an agent built later from the
+same messages continues the prompt with the answers:
+
+```rust,no_run
+use lithos_llm::Client;
+use lithos_llm::types::Message;
+use pebble_agent::{Agent, AgentError, ToolAnswer, ToolOutcome};
+
+async fn answer_photo(
+    client: Client,
+    messages: Vec<Message>,
+    tool_call_id: &str,
+    caption: String,
+) -> Result<Vec<Message>, AgentError> {
+    let mut agent = Agent::builder(client, "claude-sonnet-5")
+        .messages(messages)
+        .build()
+        .expect("the configuration is valid");
+    let answer = ToolAnswer::outcome(tool_call_id, ToolOutcome::success(caption.into()));
+    let outcome = agent.resume_prompt([answer]).await?;
+    if outcome.pending_calls().is_empty() {
+        println!("{}", outcome.text());
+    }
+    Ok(agent.messages().to_vec())
+}
+
+fn main() {}
+```
+
+`ToolAnswer::outcome` supplies a result, or a failure when a person said no.
+`ToolAnswer::run` runs the call in this process, for a call that waited only for
+permission; it passes through the middleware again, which must now let it
+through. The model is asked again once every pending call has a result. Until
+then `resume_prompt` commits the answers it was given and returns with the rest,
+and `prompt` refuses new input with `AgentError::ToolCallsPending`. An answer to
+a call that is not pending, such as one delivered twice, is refused with
+`AgentError::ToolCallNotPending` and changes nothing.
+
+The application stores the messages, delivers the calls, and makes sure two
+processes do not resume the same conversation at once. An abort or an interrupt
+while the round is running answers its pending calls as `Cancelled`, and the
+application tells whatever holds them.
+
+The messages alone cannot say how far a round got when its process died in the
+middle. An application that has to recover such a round stores a
+`RoundProgress` beside the messages, from the `tool_call_started`,
+`tool_call_pending`, and `tool_call_completed` callbacks of its
+`ConversationProjection`, and passes it to `AgentBuilder::round_progress`.
+`continue_prompt` then finishes the round: a completed call keeps its result, a
+call that never started runs, and the model is told of a call that was running
+that its result was lost. A pending call stays pending, and `continue_prompt`
+returns with it without asking the model. `resume_prompt` recovers the round the
+same way before it takes the answers.
+
+Limits cover the whole prompt, across every resume on the same agent. A new
+agent does not know what the prompt has used. An application that sets
+`AgentConfig::max_tool_rounds` or `AgentConfig::max_turns` stores
+`PromptOutcome::tool_round_count` and `turn_count`, and gives the next agent
+what is left.
+
+A time limit covers only the time the prompt runs, so the time a person takes to
+answer does not use it up. `Agent` has no clock of its own. An application that
+sets a time limit stops its clock when `prompt` returns with pending calls,
+starts it again with the time left when it calls `resume_prompt`, and calls
+`AgentControlHandle::wrap_up` when that time runs out.
+
+`CodingAgent` and `ToolRunner` wait for every call in place. There a pending
+outcome becomes a failed call.
+
 The coding layer has the same concise path for application tools. This
 example uses `pebble-coding-agent` and `serde_json`:
 
@@ -580,7 +779,15 @@ and depth. This build requires version 5: `SessionRecord::is_supported` is
 false for any other version and resuming one fails with
 `CodingAgentBuildError::UnsupportedRecord`, so an older record is refused
 rather than read back as nothing used, and no ancestry is inferred from it.
-Warm exports preserve the same scope.
+Warm exports preserve the same scope. The optional `round_progress` appears only
+in a record that stops in the middle of a tool round. A build from before it
+ignores the member and cannot continue such a record. The optional `wrap_up`
+appears only when the last prompt still owes its wrap-up answer, and
+`time_used_ms` only when the last prompt is unfinished. A build from before them
+ignores both, and continues the prompt with tools and its full time.
+
+`pebble_coding_agent::state::SessionLogEntry` is public API as well, and
+evolves the way events do.
 
 Ignoring an unknown member is free; tolerating an unknown *variant* is the
 reader's own work, because a variant a build has never heard of fails the whole

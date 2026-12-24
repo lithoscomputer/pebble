@@ -16,10 +16,10 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 pub use self::output::{ToolArtifact, ToolOutputMetadata};
-pub(crate) use self::system::CANCELLED;
+pub(crate) use self::system::{CANCELLED, ToolAnswerKind};
 pub use self::system::{
-    ToolCallNext, ToolCallRequest, ToolCatalog, ToolDescriptor, ToolDiscoveryNext, ToolId,
-    ToolIdError, ToolMiddleware, ToolOutcome, ToolScheduling, ToolService, ToolSystem,
+    ToolAnswer, ToolCallNext, ToolCallRequest, ToolCatalog, ToolDescriptor, ToolDiscoveryNext,
+    ToolId, ToolIdError, ToolMiddleware, ToolOutcome, ToolScheduling, ToolService, ToolSystem,
     ToolSystemError,
 };
 use crate::SessionScope;
@@ -111,7 +111,9 @@ impl ToolContext {
         &self.session
     }
 
-    /// The provider's identifier for this call.
+    /// The identifier of this call, which no other call of this agent has.
+    ///
+    /// It is the provider's own, unless that was empty or already used.
     #[must_use]
     pub fn tool_call_id(&self) -> &str {
         &self.tool_call_id

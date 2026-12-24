@@ -18,11 +18,11 @@ mod turn;
 use std::fmt;
 use std::result::Result as StdResult;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use lithos_llm::Client;
 use lithos_llm::types::{Error as LlmError, ErrorKind as LlmErrorKind, ReasoningEffort, Speed};
-use pebble_agent::{Agent, AgentControlHandle, ToolMiddleware};
+use pebble_agent::{Agent, AgentControlHandle, PromptLimit, ToolMiddleware};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
@@ -54,6 +54,7 @@ use crate::profile::{AgentProfile, EnvContext, ModelFacts};
 use crate::prompt_transform::{SystemPromptContext, SystemPromptTransform};
 use crate::record::{SESSION_RECORD_FORMAT_VERSION, SessionRecord};
 use crate::redact::Redactor;
+use crate::session_log::SessionCommit;
 use crate::skills::{Skill, SkillExpansion, discover_skills};
 use crate::subagent::{SubagentEventCallback, SubagentSupervisor};
 use crate::tool::{ToolDefinitionWithSource, ToolEnvProvider, ToolRegistry};
@@ -68,6 +69,9 @@ use crate::{SessionId, SessionScope, discovery};
 
 /// How long a probe run inside the environment may take.
 const PROBE_TIMEOUT_MS: u64 = 5_000;
+
+/// How long a prompt that ran out of time has for its wrap-up answer.
+const WRAP_UP_GRACE: Duration = Duration::from_secs(60);
 
 /// A live session's state, warm, for a successor in the same process.
 ///
@@ -328,9 +332,12 @@ impl CodingRuntime {
             }
         }
 
-        session
-            .conversation()
-            .replace_history(History::from_stored_messages(&record.messages));
+        session.conversation().restore(
+            History::from_stored_messages(&record.messages),
+            record.round_progress,
+            record.wrap_up,
+            record.time_used_ms,
+        );
         Ok(session)
     }
 
@@ -389,6 +396,7 @@ impl CodingRuntime {
     /// builder names are started and announced by the build, as a fresh
     /// agent's are.
     pub(crate) async fn start_from_warm_state(&mut self) -> Result<()> {
+        self.log_opened();
         self.emit(CodingEvent::SessionStarted {
             provider: Some(self.model_context.provider.clone()),
             model:    Some(self.model_context.model.clone()),
@@ -438,8 +446,31 @@ impl CodingRuntime {
         record.model = Some(self.model_context.model.clone());
         record.created_at = self.created_at;
         record.last_event_seq = self.emitter.committed_seq();
-        record.messages = self.conversation().history.to_stored_messages();
+        let conversation = self.conversation();
+        record.messages = conversation.history.to_stored_messages();
         record
+            .round_progress
+            .clone_from(&conversation.round_progress);
+        record.wrap_up = conversation.wrap_up();
+        record.time_used_ms = conversation.time_used_ms();
+        drop(conversation);
+        record
+    }
+
+    /// Opens this session in the log with the record it starts from.
+    fn log_opened(&self) {
+        let (time_used_ms, wrap_up) = {
+            let conversation = self.conversation();
+            (conversation.time_used_ms(), conversation.wrap_up())
+        };
+        self.emitter.commit(
+            self.session_scope.session_id(),
+            time_used_ms,
+            wrap_up,
+            || SessionCommit::Opened {
+                record: Box::new(self.to_record()),
+            },
+        );
     }
 
     /// Loads what the session was told, and captures where it is working.
@@ -469,6 +500,7 @@ impl CodingRuntime {
     pub(crate) async fn initialize(&mut self) -> Result<()> {
         let cancel = self.cancel_token.clone();
 
+        self.log_opened();
         self.emit(CodingEvent::SessionStarted {
             provider: Some(self.model_context.provider.clone()),
             model:    Some(self.model_context.model.clone()),
@@ -805,10 +837,15 @@ impl CodingRuntime {
         self.conversation().totals.usage
     }
 
-    /// The files the last prompt wrote or edited, this session's and its
-    /// children's, in touch order, and the most recent of them.
-    pub(crate) fn last_prompt_files(&self) -> (Vec<String>, Option<String>) {
-        self.conversation().files.snapshot()
+    /// The files this session and its children wrote or edited since the last
+    /// call, in touch order, and the most recent of them.
+    pub(crate) fn take_files_touched(&self) -> (Vec<String>, Option<String>) {
+        self.conversation().files.take()
+    }
+
+    /// The limit the last prompt reached before the model had answered.
+    pub(crate) fn last_prompt_limit(&self) -> Option<PromptLimit> {
+        self.conversation().limit
     }
 
     /// The compactions the last prompt completed, this session's own, in
@@ -1119,6 +1156,9 @@ impl CodingRuntime {
     /// [`prompt_with_cancellation`](Self::prompt_with_cancellation) would;
     /// the tool calls that already have their results are not run again.
     ///
+    /// A prompt that reached a limit and has not given its wrap-up answer is
+    /// asked only for that. The time the prompt has used still counts.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::Agent`] carrying
@@ -1140,10 +1180,14 @@ impl CodingRuntime {
         start: PromptStart,
         cancel: Option<&CancellationToken>,
     ) -> Result<Option<String>> {
-        self.conversation().begin_prompt();
         if self.state.current() == CodingAgentState::Closed {
+            // The refused prompt used nothing. What the last one had left stays
+            // for a record.
+            self.conversation().totals = PromptTotals::default();
             return Err(Error::SessionClosed);
         }
+        self.conversation()
+            .begin_prompt(matches!(start, PromptStart::Continue));
 
         let mut operation_guard = OperationGuard::new(self);
         // A child of the terminal token, so a shutdown ends the prompt too.
@@ -1236,22 +1280,45 @@ impl CodingRuntime {
 
     /// Starts the task that ends a prompt which has taken too long.
     ///
-    /// The timer cancels the prompt rather than dropping it, so the loop
-    /// unwinds through its own checkpoints and every tool call still has its
-    /// result recorded: a running call is cancelled and keeps its own result,
-    /// and a call not yet started is answered `Cancelled` without running. The
-    /// session stays open: running out of time is the prompt's failure, and
-    /// the next prompt gets a fresh budget.
+    /// When the time is up the timer asks the loop to wrap up, and gives the
+    /// wrap-up answer [`WRAP_UP_GRACE`] to arrive. Then it cancels the prompt
+    /// rather than dropping it, so the loop unwinds through its own
+    /// checkpoints. Either way every tool call still has its result
+    /// recorded: a running call is cancelled and keeps its own result, and
+    /// a call not yet started is answered `Cancelled` without running. The
+    /// session stays open, and the next prompt gets a fresh budget.
+    ///
+    /// A prompt that continues has what it left of both, and one that is
+    /// already wrapping up is not asked to again.
     fn start_wall_clock_timer(&self, prompt_cancel: &CancellationToken) -> Option<WallClockTimer> {
-        let duration = self.config.wall_clock_timeout?;
+        let timeout = self.config.wall_clock_timeout?;
+        let (time_used, wrapping_up) = {
+            let conversation = self.conversation();
+            (conversation.time_used(), conversation.limit.is_some())
+        };
+        let deadline = sleep(
+            timeout
+                .saturating_add(WRAP_UP_GRACE)
+                .saturating_sub(time_used),
+        );
         let stop = CancellationToken::new();
         let cancel = prompt_cancel.clone();
         let reason = self.interrupt_reason_handle();
+        let control = self.agent_control.clone();
         let watched = stop.clone();
         let task = tokio::spawn(async move {
+            let expire = async {
+                if !wrapping_up {
+                    sleep(timeout.saturating_sub(time_used)).await;
+                    // A prompt that has not reached its loop wraps up when it
+                    // does.
+                    control.wrap_up(PromptLimit::WallClock);
+                }
+                deadline.await;
+            };
             tokio::select! {
                 () = watched.cancelled() => {}
-                () = sleep(duration) => {
+                () = expire => {
                     reason.record(InterruptReason::WallClockTimeout);
                     cancel.cancel();
                 }
@@ -1513,21 +1580,23 @@ impl StateMachine {
 
 /// Closes a session when an operation is abandoned before its cleanup boundary.
 struct OperationGuard {
-    state:     StateMachine,
-    control:   AgentControlHandle,
-    cancel:    CancellationToken,
-    subagents: Option<SubagentSupervisor>,
-    finished:  bool,
+    conversation: Arc<Mutex<ConversationState>>,
+    state:        StateMachine,
+    control:      AgentControlHandle,
+    cancel:       CancellationToken,
+    subagents:    Option<SubagentSupervisor>,
+    finished:     bool,
 }
 
 impl OperationGuard {
     fn new(runtime: &CodingRuntime) -> Self {
         Self {
-            state:     runtime.state.clone(),
-            control:   runtime.agent_control.clone(),
-            cancel:    runtime.cancel_token.clone(),
-            subagents: runtime.subagents.clone(),
-            finished:  false,
+            conversation: Arc::clone(&runtime.conversation),
+            state:        runtime.state.clone(),
+            control:      runtime.agent_control.clone(),
+            cancel:       runtime.cancel_token.clone(),
+            subagents:    runtime.subagents.clone(),
+            finished:     false,
         }
     }
 }
@@ -1535,6 +1604,10 @@ impl OperationGuard {
 impl Drop for OperationGuard {
     fn drop(&mut self) {
         if !self.finished {
+            self.conversation
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .finish_prompt_timing();
             self.cancel.cancel();
             if let Some(supervisor) = &self.subagents {
                 supervisor.cancel_all();

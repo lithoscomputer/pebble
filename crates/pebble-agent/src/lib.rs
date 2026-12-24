@@ -11,6 +11,10 @@
 //! conversation commits, while [`EventProjection`] maps observable lifecycle
 //! events into an application event model.
 //!
+//! A call that something outside the process answers is
+//! [`ToolOutcome::Pending`]. The prompt returns with it, and
+//! [`Agent::resume_prompt`] continues once the answer is there.
+//!
 //! # One agent
 //!
 //! ```no_run
@@ -49,6 +53,7 @@ mod control;
 mod conversation;
 mod error;
 mod event;
+mod limit;
 mod model;
 mod stream;
 mod tool;
@@ -61,15 +66,16 @@ pub use self::agent::{
 pub use self::control::{
     AgentControlHandle, AgentControlSnapshot, AgentPendingInput, CompletionLease, QueueOutcome,
 };
-pub use self::conversation::ConversationProjection;
+pub use self::conversation::{ConversationProjection, RoundProgress};
 pub use self::error::{AgentBuildError, AgentError, Result};
 pub use self::event::{AgentEvent, EventProjection, FirstOutputKind};
+pub use self::limit::PromptLimit;
 pub use self::model::ModelService;
 pub use self::tool::{
-    Tool, ToolArtifact, ToolCallNext, ToolCallRequest, ToolCatalog, ToolContext, ToolDescriptor,
-    ToolDiscoveryNext, ToolError, ToolErrorKind, ToolExecutor, ToolId, ToolIdError, ToolMiddleware,
-    ToolOutcome, ToolOutput, ToolOutputMetadata, ToolOutputStats, ToolScheduling, ToolService,
-    ToolSystem, ToolSystemError,
+    Tool, ToolAnswer, ToolArtifact, ToolCallNext, ToolCallRequest, ToolCatalog, ToolContext,
+    ToolDescriptor, ToolDiscoveryNext, ToolError, ToolErrorKind, ToolExecutor, ToolId, ToolIdError,
+    ToolMiddleware, ToolOutcome, ToolOutput, ToolOutputMetadata, ToolOutputStats, ToolScheduling,
+    ToolService, ToolSystem, ToolSystemError,
 };
 pub use self::turn::{
     AfterAnswerAction, AgentLifecycle, ConversationUpdate, LifecycleError, TurnContext,

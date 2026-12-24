@@ -16,12 +16,15 @@ use std::future::pending;
 use std::time::Duration;
 
 use lithos_llm::middleware::RetryPolicy;
-use lithos_llm::types::{Message as LlmMessage, Role, ToolCall, ToolDefinition};
+use lithos_llm::types::{
+    FinishReason, Message as LlmMessage, Role, ToolCall, ToolChoice, ToolDefinition,
+};
+use pebble_agent::PromptLimit;
 use serde_json::json;
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, broadcast};
 use tokio::task::yield_now;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 
 use super::super::testing::{builder, event_name, wait_for_event};
 use super::*;
@@ -29,7 +32,7 @@ use crate::event::{EventSink, EventSinkError};
 use crate::task_reminder::TASK_REMINDER_TEXT;
 use crate::test_support::{
     ScriptedCompletion, ScriptedProvider, message_text, multi_tool_call_response, scripted_client,
-    text_delta_events, tool_call_events,
+    text_delta_events, tool_call_events, with_finish_reason,
 };
 use crate::types::LlmOutputKind;
 
@@ -591,55 +594,90 @@ async fn dropping_the_last_lease_wakes_a_parked_prompt() {
 
 // --- The wall clock ---
 
-#[tokio::test]
-async fn a_prompt_that_outlasts_its_budget_ends_with_the_budget_as_its_reason() {
-    let (mut session, _provider) = TestSession::new(vec![
+#[tokio::test(start_paused = true)]
+async fn a_prompt_that_outlasts_its_budget_wraps_up() {
+    let (mut session, provider) = TestSession::new(vec![
         ScriptedCall::response(tool_call_response("slow_tool", "call_1", json!({}))),
-        ScriptedCall::response(text_response("Should not reach this")),
+        ScriptedCall::response(text_response("wrapped up")),
+        ScriptedCall::response(text_response("next")),
     ])
     .tools([blocking_tool("slow_tool")])
     .options(CodingAgentOptions {
-        wall_clock_timeout: Some(Duration::from_millis(10)),
+        wall_clock_timeout: Some(Duration::from_secs(10)),
         enable_loop_detection: false,
         ..CodingAgentOptions::default()
     })
     .build();
 
-    let error = timeout(PATIENCE, session.prompt("Do something slow"))
+    let answer = timeout(Duration::from_secs(20), session.prompt("Do something slow"))
         .await
-        .expect("the budget ends the prompt")
-        .expect_err("the prompt ran out of time");
+        .expect("the budget ends the round")
+        .expect("the wrap-up answers");
+
+    assert_eq!(answer.as_deref(), Some("wrapped up"));
+    assert_eq!(session.last_prompt_limit(), Some(PromptLimit::WallClock));
+    assert_eq!(
+        provider.requests()[1].tool_choice(),
+        Some(&ToolChoice::None)
+    );
+    let turns = session.history().turns().to_vec();
+    assert!(
+        matches!(
+            turns.as_slice(),
+            [
+                Message::User { .. },
+                Message::Assistant { .. },
+                Message::ToolResults { results, .. },
+                Message::User { .. },
+                Message::Assistant { .. },
+            ] if results.len() == 1
+        ),
+        "the interrupted call still has its result: {turns:?}"
+    );
+    // The next prompt gets a fresh budget.
+    assert_eq!(session.state(), CodingAgentState::Idle);
+    let next = session.prompt("Try again").await.expect("the prompt runs");
+    assert_eq!(next.as_deref(), Some("next"));
+    assert_eq!(session.last_prompt_limit(), None);
+}
+
+/// The clock is paused, so the time the prompt takes is the time its limits
+/// allow: the budget, then the grace period, then the end.
+#[tokio::test(start_paused = true)]
+async fn a_wrap_up_that_takes_too_long_ends_with_the_budget_as_its_reason() {
+    let (mut session, _provider) = TestSession::new(answers("never arrives"))
+        .delayed(Duration::from_secs(600))
+        .options(CodingAgentOptions {
+            wall_clock_timeout: Some(Duration::from_secs(10)),
+            ..CodingAgentOptions::default()
+        })
+        .build();
+    let started = Instant::now();
+
+    let error = session
+        .prompt("Do something slow")
+        .await
+        .expect_err("the prompt ran out of time twice");
 
     assert!(
         matches!(error, Error::Interrupted(InterruptReason::WallClockTimeout)),
         "{error:?}"
     );
-    // Running out of time is the prompt's failure, not the session's: the
-    // session is idle again, and the next prompt gets a fresh budget.
+    assert_eq!(started.elapsed().as_secs(), 70);
     assert_eq!(session.state(), CodingAgentState::Idle);
-    assert!(
-        matches!(
-            session.history().turns().last(),
-            Some(Message::ToolResults { results, .. }) if results.len() == 1
-        ),
-        "the interrupted call still has its result: {:?}",
-        session.history().turns()
-    );
-    let answer = timeout(PATIENCE, session.prompt("Try again"))
-        .await
-        .expect("the next prompt runs")
-        .expect("the next prompt succeeds");
-    assert_eq!(answer.as_deref(), Some("Should not reach this"));
 }
 
 // --- The turn budget ---
 
 #[tokio::test]
-async fn a_prompt_that_uses_its_turn_budget_ends_with_the_budget_as_its_reason() {
+async fn a_prompt_that_uses_its_turn_budget_wraps_up() {
     let (mut session, provider) = TestSession::new(vec![
         ScriptedCall::response(tool_call_response("noop", "call_1", json!({}))),
         ScriptedCall::response(tool_call_response("noop", "call_2", json!({}))),
-        ScriptedCall::response(text_response("Would keep going")),
+        ScriptedCall::response(with_finish_reason(
+            text_response("wrapped up"),
+            FinishReason::Length,
+        )),
         ScriptedCall::response(text_response("Fresh budget")),
     ])
     .tools([noop_tool("noop")])
@@ -649,38 +687,36 @@ async fn a_prompt_that_uses_its_turn_budget_ends_with_the_budget_as_its_reason()
         ..CodingAgentOptions::default()
     })
     .build();
+    let mut events = session.subscribe();
 
-    let error = timeout(PATIENCE, session.prompt("Keep calling tools"))
+    let answer = timeout(PATIENCE, session.prompt("Keep calling tools"))
         .await
-        .expect("the budget ends the prompt")
-        .expect_err("the prompt used its budget");
+        .expect("the prompt ends")
+        .expect("the wrap-up answers");
 
-    assert!(
-        matches!(error, Error::Interrupted(InterruptReason::TurnLimit)),
-        "{error:?}"
-    );
+    assert_eq!(answer.as_deref(), Some("wrapped up"));
     assert_eq!(
-        provider.call_count(),
-        2,
-        "the model was asked exactly as many times as the budget allows"
+        session.last_prompt_limit(),
+        Some(PromptLimit::ModelTurns { max: 2 })
     );
-    // Using the budget is the prompt's failure, not the session's: the last
-    // call has its result, the session is idle, and the next prompt starts a
-    // fresh count.
-    assert_eq!(session.state(), CodingAgentState::Idle);
-    assert!(
-        matches!(
-            session.history().turns().last(),
-            Some(Message::ToolResults { results, .. }) if results.len() == 1
-        ),
-        "the last turn's call still has its result: {:?}",
-        session.history().turns()
-    );
+    // The wrap-up comes on top of the budget. It is not continued when the
+    // output limit cuts it, and the cut is still reported.
+    assert_eq!(provider.call_count(), 3);
+    // The next prompt starts a fresh count.
     let answer = timeout(PATIENCE, session.prompt("Try again"))
         .await
         .expect("the next prompt runs")
         .expect("the next prompt succeeds");
-    assert_eq!(answer.as_deref(), Some("Would keep going"));
+    assert_eq!(answer.as_deref(), Some("Fresh budget"));
+    assert_eq!(session.last_prompt_limit(), None);
+    let published = settled(&mut session, &mut events).await;
+    assert_eq!(
+        count(&published, |event| matches!(
+            event,
+            CodingEvent::Warning { kind, .. } if kind == "output_limit"
+        )),
+        1
+    );
 }
 
 #[tokio::test]
@@ -848,14 +884,13 @@ async fn a_cancellation_during_compaction_answers_the_tool_call_before_ending_th
 /// The clock is paused, so it advances only when nothing can run: that is
 /// while the prompt waits on the gate, never during the turn that reaches
 /// it. The budget therefore runs out inside the window, however slow the
-/// machine, and the second prompt's fresh budget is never eaten by a wait.
+/// machine.
 #[tokio::test(start_paused = true)]
-async fn a_budget_that_runs_out_during_compaction_answers_the_tool_call_before_ending_the_prompt() {
+async fn a_budget_that_runs_out_during_compaction_wraps_up_without_running_the_tool() {
     let (mut session, provider, runs, gate) = compacting_after_a_tool_call(CodingAgentOptions {
         wall_clock_timeout: Some(Duration::from_millis(20)),
         ..CodingAgentOptions::default()
     });
-    let reason = session.interrupt_reason_handle();
     let mut events = session.subscribe();
     let controller = tokio::spawn(async move {
         wait_for_event(&mut events, |event| {
@@ -864,19 +899,14 @@ async fn a_budget_that_runs_out_during_compaction_answers_the_tool_call_before_e
         .await;
         // The summary is held until the timer has fired, so the budget runs
         // out while the summarizing call is in flight.
-        while reason.current().is_none() {
-            sleep(Duration::from_millis(1)).await;
-        }
-        // The timer records its reason, then cancels the prompt; let its task
-        // get there before the summary wakes the prompt.
-        yield_now().await;
+        sleep(Duration::from_millis(30)).await;
         gate.notify_one();
     });
 
-    let error = timeout(PATIENCE, session.prompt(&"x".repeat(400)))
+    let answer = timeout(PATIENCE, session.prompt(&"x".repeat(400)))
         .await
         .expect("the budget ends the prompt")
-        .expect_err("the prompt ran out of time");
+        .expect("the wrap-up answers");
     // A controller still waiting on an event it missed fails the test rather
     // than hanging it.
     timeout(PATIENCE, controller)
@@ -884,12 +914,10 @@ async fn a_budget_that_runs_out_during_compaction_answers_the_tool_call_before_e
         .expect("the controller saw the summarizing call start")
         .expect("the controller finishes");
 
-    assert!(
-        matches!(error, Error::Interrupted(InterruptReason::WallClockTimeout)),
-        "{error:?}"
-    );
-    assert_the_call_was_answered_as_cancelled(&session, &runs);
-    assert_the_next_prompt_runs(&mut session, &provider).await;
+    assert_eq!(answer.as_deref(), Some("done"));
+    assert_eq!(session.last_prompt_limit(), Some(PromptLimit::WallClock));
+    assert_eq!(runs.count(), 0, "a call the time ran out on never runs");
+    assert_eq!(provider.call_count(), 2, "the tool call, then the wrap-up");
 }
 
 #[tokio::test]

@@ -23,6 +23,7 @@ use std::time::SystemTime;
 use lithos_llm::types::{
     ContentPart, Message as LlmMessage, ReasoningOutput, Role, ToolCall, ToolResult,
 };
+use pebble_agent::PromptLimit;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub use self::actor::Actor;
@@ -36,7 +37,9 @@ pub use self::todo::{
     TodoCreatedProps, TodoDeletedProps, TodoListKind, TodoListProjection, TodoProjection,
     TodoStatus, TodoUpdatedProps,
 };
-pub use self::tool::{PermissionLevel, ToolCategory, ToolErrorKind, ToolSource, ToolSummary};
+pub use self::tool::{
+    PermissionLevel, ToolApprovalOutcome, ToolCategory, ToolErrorKind, ToolSource, ToolSummary,
+};
 pub(crate) use self::tool::{parse_qualified_name, sanitize_mcp_name};
 use crate::compaction::{CompactionReason, CompactionResult, is_threshold_reason};
 use crate::error::ErrorData;
@@ -1113,6 +1116,41 @@ pub enum CodingEvent {
         /// The parsed call arguments.
         arguments:    serde_json::Value,
     },
+    /// A permission layer is about to put a tool call to the application's
+    /// approval service.
+    ///
+    /// The event sink has accepted this event before the service is asked, so
+    /// a person never sees a request the stream does not hold. It follows the
+    /// call's [`ToolCallStarted`](Self::ToolCallStarted), which carries the
+    /// arguments, and precedes one
+    /// [`ToolApprovalResolved`](Self::ToolApprovalResolved) with the same
+    /// `tool_call_id`. A call has at most one approval open at a time; one
+    /// that passes several permission layers can have several in turn.
+    ///
+    /// An approval stays unresolved in the stream when the process stops, the
+    /// prompt is dropped, or the stream itself fails while it is open.
+    ToolApprovalRequested {
+        /// The tool's registered name.
+        tool_name:    String,
+        /// The provider's identifier for the call.
+        tool_call_id: String,
+        /// The access the built-in permission table judges this tool to need.
+        /// A tool the table does not know is [`ToolCategory::Shell`], the
+        /// category it guards most.
+        category:     ToolCategory,
+    },
+    /// An approval ended.
+    ///
+    /// The event sink has accepted this event before an allowed call goes on
+    /// to run.
+    ToolApprovalResolved {
+        /// The tool's registered name.
+        tool_name:    String,
+        /// The provider's identifier for the call.
+        tool_call_id: String,
+        /// How the approval ended.
+        outcome:      ToolApprovalOutcome,
+    },
     /// A fragment of a running tool's output.
     ToolCallOutputDelta {
         /// The fragment.
@@ -1193,10 +1231,18 @@ pub enum CodingEvent {
     },
     /// The loop detector fired.
     LoopDetected,
-    /// The model asked for tools after the prompt had run every tool round
-    /// its budget allows.
+    /// The prompt reached a limit before the model had answered. The next
+    /// request is the wrap-up: the model is asked for its answer and can call
+    /// no more tools.
+    LimitReached {
+        /// The limit the prompt reached.
+        limit: PromptLimit,
+    },
+    /// The model gave no wrap-up answer after the prompt had run every tool
+    /// round its budget allows: it asked for tools again, or its response had
+    /// no text.
     ///
-    /// The calls of that turn were recorded as `Cancelled` without running.
+    /// Any calls of that turn were recorded as `Cancelled` without running.
     /// The prompt ends with
     /// [`Error::ToolRoundsExhausted`](crate::Error::ToolRoundsExhausted), and
     /// the session stays open.
@@ -1589,6 +1635,32 @@ impl CodingEvent {
                     "Tool call started"
                 );
             }
+            Self::ToolApprovalRequested {
+                tool_name,
+                tool_call_id,
+                category,
+            } => {
+                info!(
+                    session_id,
+                    tool = tool_name.as_str(),
+                    tool_call_id,
+                    category = category.as_str(),
+                    "Tool approval requested"
+                );
+            }
+            Self::ToolApprovalResolved {
+                tool_name,
+                tool_call_id,
+                outcome,
+            } => {
+                info!(
+                    session_id,
+                    tool = tool_name.as_str(),
+                    tool_call_id,
+                    outcome = outcome.as_str(),
+                    "Tool approval resolved"
+                );
+            }
             Self::ToolCallCompleted {
                 tool_name,
                 tool_call_id,
@@ -1656,6 +1728,9 @@ impl CodingEvent {
                 );
             }
             Self::LoopDetected => warn!(session_id, "Loop detected"),
+            Self::LimitReached { limit } => {
+                warn!(session_id, %limit, "Prompt limit reached; wrapping up");
+            }
             Self::ToolRoundsExhausted { limit } => {
                 warn!(session_id, limit, "Tool round budget exhausted");
             }

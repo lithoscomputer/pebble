@@ -39,6 +39,7 @@ use crate::profiles::{FileEditToolKind, ProfileDeps};
 use crate::prompt_transform::SystemPromptTransform;
 use crate::redact::{NoRedaction, Redactor};
 use crate::search::seam::SearchProvider;
+use crate::session_log::SessionLog;
 use crate::subagent::{
     ChildDeps, ChildIdentity, ChildObserver, OpenSessions, SubagentOptions, SubagentSupervisor,
 };
@@ -329,6 +330,12 @@ impl CodingRuntimeBuilder {
         self
     }
 
+    /// Logs every conversation commit durably, in order with the events.
+    pub(crate) fn session_log(mut self, log: Arc<dyn SessionLog>) -> Self {
+        self.events.log = Some(log);
+        self
+    }
+
     /// Sets the pending event queue and live subscription capacity.
     pub(crate) fn event_capacity(mut self, capacity: impl Into<EventCapacity>) -> Self {
         self.events.capacity = capacity.into();
@@ -453,16 +460,20 @@ impl CodingRuntimeBuilder {
         // A child was placed in its tree by whoever spawned it; a root names
         // itself and starts the tree's budget.
         let depth = session_scope.depth();
-        let (open_sessions, observer, inherited_emitter) = match self.child.take() {
+        // One list for the whole tree: every session records what it touched
+        // into it, and the root's prompt report reads it.
+        let (open_sessions, observer, inherited_emitter, prompt_files) = match self.child.take() {
             Some(child) => (
                 child.open_sessions,
                 child.observer,
                 Some(child.event_emitter),
+                child.prompt_files,
             ),
             None => (
                 OpenSessions::root(self.subagents.limits()),
                 self.child_observer.take(),
                 None,
+                PromptFiles::default(),
             ),
         };
         let (emitter, pump) = open_event_pipeline(
@@ -471,12 +482,9 @@ impl CodingRuntimeBuilder {
             &session_scope,
         );
 
-        // One collector for the whole tree below this session: children report
-        // what they touched into it, and the prompt's report reads it.
-        let prompt_files = PromptFiles::default();
         let supervisor = self.subagents.is_enabled().then(|| {
             SubagentSupervisor::new(Arc::new(ChildDeps {
-                parent_files: prompt_files.clone(),
+                prompt_files: prompt_files.clone(),
                 client: self.client.clone(),
                 model_selector: model.handle.to_string(),
                 profile: Arc::clone(&profile),
@@ -512,13 +520,15 @@ impl CodingRuntimeBuilder {
                 memory_tokens: 0,
                 skills_tokens: 0,
             }),
-            session_scope,
             created_at,
             config: self.options,
             conversation: Arc::new(Mutex::new(ConversationState::new(
                 History::default(),
                 prompt_files,
+                emitter.clone(),
+                session_scope.session_id().clone(),
             ))),
+            session_scope,
             emitter,
             pump,
             state,

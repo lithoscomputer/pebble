@@ -32,7 +32,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::error::ToolError;
-use super::permissions::canonical_tool_name;
+use super::permissions::{ApprovalLog, canonical_tool_name};
 use super::registry::{
     CodingEventEmitter, RegisteredTool, ToolContext, ToolEnvProvider, ToolRegistry,
 };
@@ -497,11 +497,32 @@ impl agent::ToolService for CodingToolService {
 impl agent::ToolMiddleware for CodingToolService {
     async fn call(
         &self,
-        request: agent::ToolCallRequest,
+        mut request: agent::ToolCallRequest,
         next: agent::ToolCallNext<'_>,
     ) -> StdResult<agent::ToolOutcome, agent::ToolSystemError> {
         let call_id = request.call().id.clone();
         let tool_name = request.call().name.clone();
+        // A log that did not hold the start would tell a successor that the
+        // call never ran. A log that cannot be written has already stopped
+        // the prompt, and the round can be cancelled during the wait.
+        if self.emitter.logs_commits()
+            && (self.emitter.flush().await.is_err() || request.cancellation().is_cancelled())
+        {
+            return Ok(agent::ToolOutcome::failure(
+                ToolErrorKind::Cancelled,
+                "Cancelled",
+            ));
+        }
+        // Permission layers belong to the application and may serve many
+        // sessions, so the call carries the stream its approvals go on.
+        request.extensions_mut().insert(ApprovalLog::new(
+            SessionBoundEmitter::new(
+                self.emitter.clone(),
+                self.session_scope.session_id().as_str(),
+                Some(call_id.clone()),
+            ),
+            Arc::clone(&self.redactor),
+        ));
         let outcome = next.run(request).await?;
         Ok(self.finish_terminal(&call_id, &tool_name, outcome))
     }
