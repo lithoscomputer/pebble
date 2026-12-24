@@ -12,7 +12,7 @@
 //! The serialized form of [`SessionLogEntry`] is public API and evolves by
 //! addition: new kinds of commit and new optional members.
 
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use lithos_llm::types::ToolResult;
@@ -73,6 +73,17 @@ pub struct SessionLogEntry {
     pub wrap_up:         Option<PromptLimit>,
     /// What changed.
     pub commit:          SessionCommit,
+}
+
+/// What one prompt has used of its limits, over every process that ran it.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct PromptUse {
+    /// The limit the prompt reached, once it is wrapping up.
+    pub(crate) limit:     Option<PromptLimit>,
+    /// How long the prompt has run.
+    pub(crate) time_used: Duration,
+    /// The model turns and tool rounds the prompt has used.
+    pub(crate) progress:  PromptProgress,
 }
 
 /// What one [`SessionLogEntry`] changed.

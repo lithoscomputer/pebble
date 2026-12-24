@@ -33,6 +33,7 @@ pub(crate) use self::builder::CodingRuntimeBuilder;
 pub(crate) use self::control::{actor_from_attribution, input_message, steering_message};
 pub use self::retry::RetryEventObserver;
 use self::turn::{CodingAgentBridge, ConversationState};
+use crate::coding_agent::millis;
 pub(crate) use crate::coding_agent::{
     CodingAgentBuildError, CodingInput, FailoverOutlook, PromptTiming, ResumeMode, ShutdownReason,
 };
@@ -54,7 +55,7 @@ use crate::profile::{AgentProfile, EnvContext, ModelFacts};
 use crate::prompt_transform::{SystemPromptContext, SystemPromptTransform};
 use crate::record::{SESSION_RECORD_FORMAT_VERSION, SessionRecord};
 use crate::redact::Redactor;
-use crate::session_log::SessionCommit;
+use crate::session_log::{PromptUse, SessionCommit};
 use crate::skills::{Skill, SkillExpansion, discover_skills};
 use crate::subagent::{SubagentEventCallback, SubagentSupervisor};
 use crate::tool::{ToolDefinitionWithSource, ToolEnvProvider, ToolRegistry};
@@ -335,9 +336,11 @@ impl CodingRuntime {
         session.conversation().restore(
             History::from_stored_messages(&record.messages),
             record.round_progress,
-            record.wrap_up,
-            record.time_used_ms,
-            record.prompt_progress,
+            PromptUse {
+                limit:     record.wrap_up,
+                time_used: Duration::from_millis(record.time_used_ms.unwrap_or_default()),
+                progress:  record.prompt_progress.unwrap_or_default(),
+            },
         );
         Ok(session)
     }
@@ -452,32 +455,24 @@ impl CodingRuntime {
         record
             .round_progress
             .clone_from(&conversation.round_progress);
-        record.wrap_up = conversation.wrap_up();
-        record.time_used_ms = conversation.time_used_ms();
-        record.prompt_progress = conversation.prompt_progress();
+        let unfinished = conversation.unfinished();
+        record.wrap_up = unfinished.and_then(|used| used.limit);
+        record.time_used_ms = unfinished.map(|used| millis(used.time_used));
+        record.prompt_progress = unfinished.map(|used| used.progress);
         drop(conversation);
         record
     }
 
     /// Opens this session in the log with the record it starts from.
     fn log_opened(&self) {
-        let (time_used_ms, prompt_progress, wrap_up) = {
-            let conversation = self.conversation();
-            (
-                conversation.time_used_ms(),
-                conversation.prompt_progress(),
-                conversation.wrap_up(),
-            )
-        };
-        self.emitter.commit(
-            self.session_scope.session_id(),
-            time_used_ms,
-            prompt_progress,
-            wrap_up,
-            || SessionCommit::Opened {
-                record: Box::new(self.to_record()),
-            },
-        );
+        // `to_record` takes the lock again, so this must not hold it.
+        let unfinished = self.conversation().unfinished();
+        self.emitter
+            .commit(self.session_scope.session_id(), unfinished, || {
+                SessionCommit::Opened {
+                    record: Box::new(self.to_record()),
+                }
+            });
     }
 
     /// Loads what the session was told, and captures where it is working.
@@ -852,7 +847,7 @@ impl CodingRuntime {
 
     /// The limit the last prompt reached before the model had answered.
     pub(crate) fn last_prompt_limit(&self) -> Option<PromptLimit> {
-        self.conversation().limit
+        self.conversation().used.limit
     }
 
     /// The compactions the last prompt completed, this session's own, in
@@ -1302,7 +1297,7 @@ impl CodingRuntime {
         let timeout = self.config.wall_clock_timeout?;
         let (time_used, wrapping_up) = {
             let conversation = self.conversation();
-            (conversation.time_used(), conversation.limit.is_some())
+            (conversation.time_used(), conversation.used.limit.is_some())
         };
         let deadline = sleep(
             timeout
