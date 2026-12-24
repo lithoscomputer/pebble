@@ -58,6 +58,14 @@ const DEFAULT_REPLAY_MAX_DELAY: Duration = Duration::from_secs(60);
 const RESULT_LOST: &str = "The agent restarted while this call was running, so its result was \
                            lost. The call may or may not have taken effect.";
 
+/// The result of a call that shares its round with an exclusive one.
+const EXCLUSIVE_PEER: &str =
+    "this tool did not run because an exclusive tool must run alone in its round";
+
+/// The result of a call that may not run ahead of a pending one.
+const AFTER_PENDING: &str = "this tool did not run because an earlier call of its round had no result yet and the two must \
+     run in order; call it again if it is still needed";
+
 /// A user message accepted by [`Agent::prompt`], steering, or follow-up.
 ///
 /// A message may carry an attribution: an opaque value the layer that queued
@@ -1300,22 +1308,28 @@ impl Agent {
                         if prompt_cancel.is_cancelled() {
                             return Err(AgentError::Aborted);
                         }
-                        if self.control.has_reached_limit() {
+                        match boundary_action {
+                            AfterAnswerAction::WrapUp(limit) => {
+                                self.control.reach_limit(Some(limit));
+                                continue;
+                            }
                             // A message the stage handed over before the time
                             // ran out is input the wrap-up still answers.
-                            if let AfterAnswerAction::ContinueWith(message) = boundary_action {
+                            AfterAnswerAction::ContinueWith(message)
+                                if self.control.has_reached_limit() =>
+                            {
                                 self.commit_user_message(message);
                                 continue;
                             }
-                            if self.control.ends_at_answer() {
+                            AfterAnswerAction::Complete | AfterAnswerAction::Continue
+                                if self.control.ends_at_answer() =>
+                            {
                                 break response;
                             }
-                        }
-                        if round_cancel.is_cancelled() {
-                            self.emit_pending_interrupts();
-                            continue;
-                        }
-                        match boundary_action {
+                            _ if round_cancel.is_cancelled() => {
+                                self.emit_pending_interrupts();
+                                continue;
+                            }
                             AfterAnswerAction::Complete => {}
                             AfterAnswerAction::Continue => continue,
                             AfterAnswerAction::ContinueWith(message) => {
@@ -1837,10 +1851,7 @@ impl Agent {
             let mut results: Vec<_> = calls
                 .iter()
                 .filter(|call| call.id != exclusive.id)
-                .map(|call| {
-                    self.answer_without_running(call, cancel)
-                        .unwrap_or_else(|| self.refuse_exclusive_peer(call))
-                })
+                .map(|call| self.answer_or_refuse(call, cancel, EXCLUSIVE_PEER))
                 .collect();
             if let Some(index) = calls.iter().position(|call| call.id == exclusive.id) {
                 let call = &calls[index];
@@ -1849,15 +1860,27 @@ impl Agent {
             return results;
         }
 
-        let sequential = round.iter().any(|call| {
+        let is_ordered = |call: &ToolCall| {
             tools
                 .find_by_name(&call.name)
                 .is_some_and(|tool| tool.scheduling() == ToolScheduling::Sequential)
-        });
-        if sequential {
+        };
+        if round.iter().any(is_ordered) {
             let mut results = Vec::with_capacity(calls.len());
+            let mut is_pending = false;
+            let mut is_ordered_pending = false;
             for call in calls {
-                results.push(self.execute_tool(turn, call, tools, cancel).await);
+                let is_ordered = is_ordered(call);
+                let executed = if is_ordered_pending || (is_ordered && is_pending) {
+                    self.answer_or_refuse(call, cancel, AFTER_PENDING)
+                } else {
+                    self.execute_tool(turn, call, tools, cancel).await
+                };
+                if executed.result.is_none() {
+                    is_pending = true;
+                    is_ordered_pending |= is_ordered;
+                }
+                results.push(executed);
             }
             results
         } else {
@@ -1963,16 +1986,19 @@ impl Agent {
         })
     }
 
-    fn refuse_exclusive_peer(&self, call: &ToolCall) -> ExecutedCall {
-        self.start_tool(call);
-        self.complete_tool(
-            call,
-            ToolOutcome::failure(
-                ToolErrorKind::Denied,
-                "this tool did not run because an exclusive tool must run alone in its round",
-            ),
-            None,
-        )
+    /// Settles a call that may not run beside the others of its round.
+    fn answer_or_refuse(
+        &self,
+        call: &ToolCall,
+        cancel: &CancellationToken,
+        reason: &str,
+    ) -> ExecutedCall {
+        self.answer_without_running(call, cancel)
+            .unwrap_or_else(|| {
+                self.start_tool(call);
+                let outcome = ToolOutcome::failure(ToolErrorKind::Denied, reason);
+                self.complete_tool(call, outcome, None)
+            })
     }
 
     fn start_tool(&self, call: &ToolCall) {
@@ -3264,12 +3290,15 @@ mod tests {
         assert_eq!(tool_choices(&requests).len(), 1);
     }
 
-    /// Steering during the wrap-up request reaches the model in a repeat of it.
-    /// The prompt has still reached its limit once.
+    /// Steering during the wrap-up request does not cut it short, or each
+    /// message would add a request after the limit.
     #[tokio::test]
-    async fn steering_the_wrap_up_repeats_it_without_tools() {
-        let (model, requests) =
-            ScriptedModel::recording([counting_call("call"), text_response("wrapped up")]);
+    async fn steering_during_the_wrap_up_waits_for_the_next_prompt() {
+        let (model, requests) = ScriptedModel::recording([
+            counting_call("call"),
+            text_response("wrapped up"),
+            text_response("brief"),
+        ]);
         // Projection runs inside the loop, so the steer lands before the
         // wrap-up request opens its stream.
         let control = AgentControlHandle::detached();
@@ -3302,20 +3331,16 @@ mod tests {
         assert_eq!(outcome.text(), "wrapped up");
         assert_eq!(outcome.limit(), Some(PromptLimit::ModelTurns { max: 1 }));
         assert_eq!(limits_reached(&drained(&mut events)).len(), 1);
-        assert_eq!(
-            tool_choices(&requests).last(),
-            Some(&Some(ToolChoice::None))
-        );
+        assert_eq!(tool_choices(&requests), [
+            Some(ToolChoice::Auto),
+            Some(ToolChoice::None)
+        ]);
+        assert_eq!(agent.control_handle().pending_steering(), 1);
+
+        let next = agent.prompt("more").await.expect("the prompt succeeds");
+        assert_eq!(next.text(), "brief");
         let texts: Vec<_> = agent.messages().iter().map(message_text_content).collect();
-        assert_eq!(
-            texts
-                .iter()
-                .filter(|text| text.contains("limit of 1"))
-                .count(),
-            1,
-            "{texts:?}"
-        );
-        assert!(texts.contains(&"be brief".to_owned()), "{texts:?}");
+        assert_eq!(texts[texts.len() - 3..], ["more", "be brief", "brief"]);
     }
 
     #[tokio::test]

@@ -1,6 +1,6 @@
 //! Explicit projection of committed conversation changes.
 
-use lithos_llm::types::{ContentPart, Message, Response, ToolCall, ToolResult};
+use lithos_llm::types::{ContentPart, FinishReason, Message, Response, ToolCall, ToolResult};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -115,6 +115,8 @@ pub struct PromptProgress {
     pub tool_calls:  usize,
     /// The tool rounds opened, the one under way included.
     pub tool_rounds: usize,
+    /// The answers that stopped at the model's output limit.
+    pub cut_answers: usize,
 }
 
 impl PromptProgress {
@@ -129,6 +131,8 @@ impl PromptProgress {
         self.turns += 1;
         self.tool_calls += calls;
         self.tool_rounds += usize::from(calls > 0);
+        self.cut_answers +=
+            usize::from(calls == 0 && response.finish_reason == FinishReason::Length);
     }
 }
 

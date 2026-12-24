@@ -24,6 +24,8 @@ pub enum PromptLimit {
     },
     /// The prompt ran out of time.
     WallClock,
+    /// The model's answers kept stopping at its output limit.
+    OutputTokens,
 }
 
 impl PromptLimit {
@@ -31,10 +33,14 @@ impl PromptLimit {
     ///
     /// Model-visible API: the model reads it, and it stays in the conversation.
     pub(crate) fn wrap_up_message(self) -> String {
+        let length = match self {
+            Self::OutputTokens => " Keep it short enough to fit in one answer.",
+            Self::ModelTurns { .. } | Self::ToolRounds { .. } | Self::WallClock => "",
+        };
         format!(
             "You have reached the {self} for this prompt, so you cannot call any more tools. \
              Answer now with what you already have: say what you finished, what you found, and \
-             what is still undone."
+             what is still undone.{length}"
         )
     }
 }
@@ -45,6 +51,7 @@ impl fmt::Display for PromptLimit {
             Self::ModelTurns { max } => write!(formatter, "limit of {max} model turns"),
             Self::ToolRounds { max } => write!(formatter, "limit of {max} tool rounds"),
             Self::WallClock => formatter.write_str("time limit"),
+            Self::OutputTokens => formatter.write_str("output limit"),
         }
     }
 }

@@ -7,4 +7,4 @@ status = "success"
 inherit = false
 
 [env.add]
-OPENAI_API_KEY = "exec_leaves_a_twice_cut_answer"
+OPENAI_API_KEY = "exec_wraps_up_a_twice_cut_answer"

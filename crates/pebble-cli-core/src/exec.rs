@@ -215,6 +215,7 @@ fn report_interrupt(reason: InterruptReason) {
         InterruptReason::WallClockTimeout => "the prompt ran out of time",
         InterruptReason::Cancelled => "the prompt was interrupted",
         InterruptReason::TurnLimit => "the prompt used its turn budget",
+        InterruptReason::OutputLimit => "the model's answers kept stopping at its output limit",
         _ => "the prompt was stopped",
     };
     print_err(&format!("error: {what}"));

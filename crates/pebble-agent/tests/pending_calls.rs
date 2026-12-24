@@ -618,10 +618,9 @@ async fn a_resumed_prompt_keeps_the_budget_it_has_left() {
 #[tokio::test]
 async fn resumed_calls_keep_the_order_their_whole_round_needs() {
     let fixture = Fixture::new();
-    let ordered = counting("ordered", &Arc::default()).with_scheduling(ToolScheduling::Sequential);
     let mut agent = fixture
         .builder([asks_for(&["ordered", "device", "device"]), answer("done")])
-        .tools([ordered])
+        .tools([ordered(&Arc::default())])
         .build()
         .expect("the agent builds");
     agent.prompt("work").await.expect("the prompt returns");
@@ -651,6 +650,49 @@ async fn resumed_calls_keep_the_order_their_whole_round_needs() {
         ]
         .map(|(step, id)| (step, id.to_owned()))
     );
+}
+
+/// A call that must run in order does not overtake a pending one, on either
+/// side of it.
+#[tokio::test]
+async fn a_pending_call_keeps_the_order_its_round_needs() {
+    for (device, later) in [
+        (ToolScheduling::Concurrent, ToolScheduling::Sequential),
+        (ToolScheduling::Sequential, ToolScheduling::Concurrent),
+    ] {
+        let fixture = Fixture::new();
+        let runs = Arc::default();
+        let model = ScriptedModel {
+            responses: Mutex::new([asks_for(&["device", "later"]), answer("done")].into()),
+            requests:  Arc::clone(&fixture.requests),
+        };
+        let mut agent = Agent::builder(model, "test/model")
+            .tools([
+                counting("device", &fixture.device).with_scheduling(device),
+                counting("later", &runs).with_scheduling(later),
+            ])
+            .tool_middleware(Arc::new(Gate {
+                open: Arc::clone(&fixture.open),
+            }))
+            .build()
+            .expect("the agent builds");
+
+        let outcome = agent.prompt("work").await.expect("the prompt returns");
+        assert_eq!(ids(outcome.pending_calls()), ["call_0"]);
+        let outcome = agent
+            .resume_prompt([supplied("call_0", "photo")])
+            .await
+            .expect("the prompt resumes");
+
+        assert_eq!(outcome.text(), "done");
+        assert_eq!(runs.load(Ordering::SeqCst), 0, "the later call never ran");
+        let results = results(agent.messages());
+        assert!(
+            matches!(&results[0], (id, text, true) if id == "call_1" && text.contains("in order")),
+            "{results:?}"
+        );
+        assert_eq!(results[1].0, "call_0");
+    }
 }
 
 /// Cancels the prompt from inside discovery, which then fails or never ends.
@@ -921,8 +963,8 @@ async fn dies_during<T>(prompt: impl Future<Output = T>) {
 async fn a_round_cut_short(fixture: &Fixture) -> (Vec<Message>, RoundProgress) {
     let stored = StoredProgress::default();
     let mut agent = fixture
-        .builder([asks_for(&["local", "device", "stuck", "local"])])
-        .tools([stuck()])
+        .builder([asks_for(&["ordered", "device", "stuck", "local"])])
+        .tools([ordered(&fixture.local), stuck()])
         .conversation_projection(Arc::new(stored.clone()))
         .build()
         .expect("the agent builds");
@@ -930,13 +972,17 @@ async fn a_round_cut_short(fixture: &Fixture) -> (Vec<Message>, RoundProgress) {
     (agent.messages().to_vec(), stored.get())
 }
 
-/// A tool that never ends and makes its round run in order.
+/// A tool that never ends.
 fn stuck() -> Tool {
     Tool::function("stuck", "stuck", json!({}), |_context, _arguments| {
         pending()
     })
     .expect("the tool is valid")
-    .with_scheduling(ToolScheduling::Sequential)
+}
+
+/// A tool that makes its round run in order.
+fn ordered(runs: &Arc<AtomicUsize>) -> Tool {
+    counting("ordered", runs).with_scheduling(ToolScheduling::Sequential)
 }
 
 /// Each result as `(call id, what became of the call)`.
@@ -945,7 +991,7 @@ fn fates(messages: &[Message]) -> Vec<(String, &'static str)> {
         .into_iter()
         .map(|(id, text, _)| {
             let fate = match text.as_str() {
-                "local ran" => "ran",
+                "local ran" | "ordered ran" => "ran",
                 "photo" => "answered",
                 "Cancelled" => "cancelled",
                 text if text.contains("its result was lost") => "lost",
@@ -967,7 +1013,7 @@ async fn a_restart_recovers_the_round_and_keeps_its_pending_call_open() {
     let stored = StoredProgress(Arc::new(Mutex::new(progress.clone())));
     let mut second = fixture
         .builder([])
-        .tools([stuck()])
+        .tools([ordered(&fixture.local), stuck()])
         .messages(messages)
         .round_progress(progress)
         .conversation_projection(Arc::new(stored.clone()))
@@ -1027,7 +1073,7 @@ async fn an_answer_can_come_before_the_round_is_recovered() {
     let restarted = |script: Vec<Response>| {
         fixture
             .builder(script)
-            .tools([stuck()])
+            .tools([ordered(&fixture.local), stuck()])
             .messages(messages.clone())
             .round_progress(progress.clone())
             .build()

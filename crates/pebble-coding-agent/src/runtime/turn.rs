@@ -65,7 +65,7 @@ const OUTPUT_LIMIT_CONTINUATION: &str = "Your previous answer stopped at the out
 ///
 /// The limit is the model's own maximum unless the application lowered it, so
 /// a second request would spend the whole budget to reach the same place.
-const MAX_OUTPUT_LIMIT_CONTINUATIONS: u32 = 1;
+const MAX_OUTPUT_LIMIT_CONTINUATIONS: usize = 1;
 
 /// The `kind` of the warning that reports an answer cut at the output limit.
 const OUTPUT_LIMIT_WARNING: &str = "output_limit";
@@ -127,9 +127,6 @@ pub(super) struct ConversationState {
     inference_start: Option<Instant>,
     tool_start: Option<Instant>,
     boundary_error: Option<Error>,
-    /// How many times this prompt has asked the model to continue an answer
-    /// that stopped at the output limit.
-    output_limit_continuations: u32,
     /// What this prompt has used. Its time is what it ran before
     /// `running_since`.
     pub(super) used: PromptUse,
@@ -167,7 +164,6 @@ impl ConversationState {
             inference_start: None,
             tool_start: None,
             boundary_error: None,
-            output_limit_continuations: 0,
             used: PromptUse::default(),
             running_since: None,
             replacing: None,
@@ -193,7 +189,6 @@ impl ConversationState {
         self.inference_start = None;
         self.tool_start = None;
         self.boundary_error = None;
-        self.output_limit_continuations = 0;
     }
 
     fn begin_inference(&mut self, local: ContextWindowSnapshot) {
@@ -245,14 +240,6 @@ impl ConversationState {
     fn interrupt_round(&mut self) {
         self.finish_inference();
         self.pending_task_reminder = None;
-    }
-
-    fn continue_after_output_limit(&mut self) -> bool {
-        if self.output_limit_continuations >= MAX_OUTPUT_LIMIT_CONTINUATIONS {
-            return false;
-        }
-        self.output_limit_continuations += 1;
-        true
     }
 
     fn record_response_usage(&mut self, usage: Usage) -> Option<ContextWindowSnapshot> {
@@ -490,27 +477,33 @@ impl CodingAgentBridge {
     /// The answer as far as it got is already committed, so the request is one
     /// more user turn on top of it. Every cut is reported as a warning; only
     /// the first [`MAX_OUTPUT_LIMIT_CONTINUATIONS`] in a prompt earn a
-    /// continuation, and after that the answer stands as it is.
-    fn continue_after_output_limit(&self) -> Option<agent::UserMessage> {
-        let continued = self
+    /// continuation, and after that the prompt wraps up.
+    fn after_output_limit(&self) -> agent::AfterAnswerAction {
+        // The cut being answered is counted already.
+        let cuts = self
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .continue_after_output_limit();
-        self.report_output_limit(continued);
-        continued.then(|| agent::UserMessage::text(OUTPUT_LIMIT_CONTINUATION))
+            .used
+            .progress
+            .cut_answers;
+        if cuts <= MAX_OUTPUT_LIMIT_CONTINUATIONS {
+            self.report_output_limit("asking it to continue", true);
+            agent::AfterAnswerAction::ContinueWith(agent::UserMessage::text(
+                OUTPUT_LIMIT_CONTINUATION,
+            ))
+        } else {
+            self.report_output_limit("asking for a short final answer", false);
+            agent::AfterAnswerAction::WrapUp(agent::PromptLimit::OutputTokens)
+        }
     }
 
-    /// Warns that the output limit cut an answer short, and whether the model
-    /// is asked to continue it.
-    fn report_output_limit(&self, continued: bool) {
+    /// Warns that the output limit cut an answer short, what follows, and
+    /// whether the model is asked to continue that answer.
+    fn report_output_limit(&self, what_follows: &str, continued: bool) {
         self.emit(CodingEvent::Warning {
             kind:    OUTPUT_LIMIT_WARNING.to_owned(),
-            message: if continued {
-                "The answer stopped at the model's output limit; asking it to continue".to_owned()
-            } else {
-                "The answer stopped at the model's output limit; leaving it as it stands".to_owned()
-            },
+            message: format!("The answer stopped at the model's output limit; {what_follows}"),
             details: serde_json::json!({
                 "max_output_tokens": max_output_tokens(&self.config, &self.model_context.facts),
                 "continued": continued,
@@ -958,7 +951,7 @@ impl agent::AgentLifecycle for CodingAgentBridge {
     ) -> StdResult<agent::ConversationUpdate, agent::LifecycleError> {
         // No `after_answer` stage follows a wrap-up, so its cut is reported here.
         if self.limit().is_some() && response.finish_reason == FinishReason::Length {
-            self.report_output_limit(false);
+            self.report_output_limit("leaving it as it stands", false);
         }
         // Do not run tools until the response that requested them is durable.
         self.flush_events().await?;
@@ -1010,10 +1003,8 @@ impl agent::AgentLifecycle for CodingAgentBridge {
         response: &Response,
         cancel: &CancellationToken,
     ) -> StdResult<agent::AfterAnswerAction, agent::LifecycleError> {
-        if response.finish_reason == FinishReason::Length
-            && let Some(continuation) = self.continue_after_output_limit()
-        {
-            return Ok(agent::AfterAnswerAction::ContinueWith(continuation));
+        if response.finish_reason == FinishReason::Length {
+            return Ok(self.after_output_limit());
         }
         let Some(supervisor) = self.subagents.as_ref() else {
             return Ok(agent::AfterAnswerAction::Complete);
@@ -1222,6 +1213,9 @@ impl CodingRuntime {
                     }
                     agent::PromptLimit::WallClock => {
                         Error::Interrupted(InterruptReason::WallClockTimeout)
+                    }
+                    agent::PromptLimit::OutputTokens => {
+                        Error::Interrupted(InterruptReason::OutputLimit)
                     }
                 };
                 self.check_pump().await?;
