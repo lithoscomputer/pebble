@@ -58,6 +58,14 @@ const DEFAULT_REPLAY_MAX_DELAY: Duration = Duration::from_secs(60);
 const RESULT_LOST: &str = "The agent restarted while this call was running, so its result was \
                            lost. The call may or may not have taken effect.";
 
+/// The result of a call that shares its round with an exclusive one.
+const EXCLUSIVE_PEER: &str =
+    "this tool did not run because an exclusive tool must run alone in its round";
+
+/// The result of a call that may not run ahead of a pending one.
+const AFTER_PENDING: &str = "this tool did not run because an earlier call of its round had no result yet and the two must \
+     run in order; call it again if it is still needed";
+
 /// A user message accepted by [`Agent::prompt`], steering, or follow-up.
 ///
 /// A message may carry an attribution: an opaque value the layer that queued
@@ -1300,27 +1308,29 @@ impl Agent {
                         if prompt_cancel.is_cancelled() {
                             return Err(AgentError::Aborted);
                         }
-                        if let AfterAnswerAction::WrapUp(limit) = &boundary_action {
-                            self.control.reach_limit(Some(*limit));
-                            continue;
-                        }
-                        if self.control.has_reached_limit() {
+                        match boundary_action {
+                            AfterAnswerAction::WrapUp(limit) => {
+                                self.control.reach_limit(Some(limit));
+                                continue;
+                            }
                             // A message the stage handed over before the time
                             // ran out is input the wrap-up still answers.
-                            if let AfterAnswerAction::ContinueWith(message) = boundary_action {
+                            AfterAnswerAction::ContinueWith(message)
+                                if self.control.has_reached_limit() =>
+                            {
                                 self.commit_user_message(message);
                                 continue;
                             }
-                            if self.control.ends_at_answer() {
+                            AfterAnswerAction::Complete | AfterAnswerAction::Continue
+                                if self.control.ends_at_answer() =>
+                            {
                                 break response;
                             }
-                        }
-                        if round_cancel.is_cancelled() {
-                            self.emit_pending_interrupts();
-                            continue;
-                        }
-                        match boundary_action {
-                            AfterAnswerAction::Complete | AfterAnswerAction::WrapUp(_) => {}
+                            _ if round_cancel.is_cancelled() => {
+                                self.emit_pending_interrupts();
+                                continue;
+                            }
+                            AfterAnswerAction::Complete => {}
                             AfterAnswerAction::Continue => continue,
                             AfterAnswerAction::ContinueWith(message) => {
                                 self.commit_user_message(message);
@@ -1841,10 +1851,7 @@ impl Agent {
             let mut results: Vec<_> = calls
                 .iter()
                 .filter(|call| call.id != exclusive.id)
-                .map(|call| {
-                    self.answer_without_running(call, cancel)
-                        .unwrap_or_else(|| self.refuse_exclusive_peer(call))
-                })
+                .map(|call| self.answer_or_refuse(call, cancel, EXCLUSIVE_PEER))
                 .collect();
             if let Some(index) = calls.iter().position(|call| call.id == exclusive.id) {
                 let call = &calls[index];
@@ -1865,8 +1872,7 @@ impl Agent {
             for call in calls {
                 let is_ordered = is_ordered(call);
                 let executed = if is_ordered_pending || (is_ordered && is_pending) {
-                    self.answer_without_running(call, cancel)
-                        .unwrap_or_else(|| self.refuse_after_pending(call))
+                    self.answer_or_refuse(call, cancel, AFTER_PENDING)
                 } else {
                     self.execute_tool(turn, call, tools, cancel).await
                 };
@@ -1980,28 +1986,19 @@ impl Agent {
         })
     }
 
-    fn refuse_exclusive_peer(&self, call: &ToolCall) -> ExecutedCall {
-        self.refuse(
-            call,
-            "this tool did not run because an exclusive tool must run alone in its round",
-        )
-    }
-
-    fn refuse_after_pending(&self, call: &ToolCall) -> ExecutedCall {
-        self.refuse(
-            call,
-            "this tool did not run because an earlier call of its round had no result yet and the \
-             two must run in order; call it again if it is still needed",
-        )
-    }
-
-    fn refuse(&self, call: &ToolCall, reason: &str) -> ExecutedCall {
-        self.start_tool(call);
-        self.complete_tool(
-            call,
-            ToolOutcome::failure(ToolErrorKind::Denied, reason),
-            None,
-        )
+    /// Settles a call that may not run beside the others of its round.
+    fn answer_or_refuse(
+        &self,
+        call: &ToolCall,
+        cancel: &CancellationToken,
+        reason: &str,
+    ) -> ExecutedCall {
+        self.answer_without_running(call, cancel)
+            .unwrap_or_else(|| {
+                self.start_tool(call);
+                let outcome = ToolOutcome::failure(ToolErrorKind::Denied, reason);
+                self.complete_tool(call, outcome, None)
+            })
     }
 
     fn start_tool(&self, call: &ToolCall) {

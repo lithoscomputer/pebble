@@ -138,7 +138,8 @@ Limits do not start over, whether the prompt continues in this process or
 another. A prompt that was not wrapping up has the model turns and tool rounds
 it had left. With none left, it is asked to wrap up. The record's
 `prompt_progress` holds the counts. A round counts from the moment the model
-asks for it, so finishing an open round does not count it again.
+asks for it, so finishing an open round does not count it again. An answer cut at
+the output limit counts too, so the one continuation it earns is not offered again.
 
 Under a wall-clock timeout, the prompt has the time it had left, and so does a
 wrap-up. The time between the two processes does not count. The record's

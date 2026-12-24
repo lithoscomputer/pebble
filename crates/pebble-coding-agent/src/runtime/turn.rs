@@ -65,7 +65,7 @@ const OUTPUT_LIMIT_CONTINUATION: &str = "Your previous answer stopped at the out
 ///
 /// The limit is the model's own maximum unless the application lowered it, so
 /// a second request would spend the whole budget to reach the same place.
-const MAX_OUTPUT_LIMIT_CONTINUATIONS: u32 = 1;
+const MAX_OUTPUT_LIMIT_CONTINUATIONS: usize = 1;
 
 /// The `kind` of the warning that reports an answer cut at the output limit.
 const OUTPUT_LIMIT_WARNING: &str = "output_limit";
@@ -127,9 +127,6 @@ pub(super) struct ConversationState {
     inference_start: Option<Instant>,
     tool_start: Option<Instant>,
     boundary_error: Option<Error>,
-    /// How many times this prompt has asked the model to continue an answer
-    /// that stopped at the output limit.
-    output_limit_continuations: u32,
     /// What this prompt has used. Its time is what it ran before
     /// `running_since`.
     pub(super) used: PromptUse,
@@ -167,7 +164,6 @@ impl ConversationState {
             inference_start: None,
             tool_start: None,
             boundary_error: None,
-            output_limit_continuations: 0,
             used: PromptUse::default(),
             running_since: None,
             replacing: None,
@@ -193,7 +189,6 @@ impl ConversationState {
         self.inference_start = None;
         self.tool_start = None;
         self.boundary_error = None;
-        self.output_limit_continuations = 0;
     }
 
     fn begin_inference(&mut self, local: ContextWindowSnapshot) {
@@ -245,14 +240,6 @@ impl ConversationState {
     fn interrupt_round(&mut self) {
         self.finish_inference();
         self.pending_task_reminder = None;
-    }
-
-    fn continue_after_output_limit(&mut self) -> bool {
-        if self.output_limit_continuations >= MAX_OUTPUT_LIMIT_CONTINUATIONS {
-            return false;
-        }
-        self.output_limit_continuations += 1;
-        true
     }
 
     fn record_response_usage(&mut self, usage: Usage) -> Option<ContextWindowSnapshot> {
@@ -492,12 +479,15 @@ impl CodingAgentBridge {
     /// the first [`MAX_OUTPUT_LIMIT_CONTINUATIONS`] in a prompt earn a
     /// continuation, and after that the prompt wraps up.
     fn after_output_limit(&self) -> agent::AfterAnswerAction {
-        let continued = self
+        // The cut being answered is counted already.
+        let cuts = self
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .continue_after_output_limit();
-        if continued {
+            .used
+            .progress
+            .cut_answers;
+        if cuts <= MAX_OUTPUT_LIMIT_CONTINUATIONS {
             self.report_output_limit("asking it to continue", true);
             agent::AfterAnswerAction::ContinueWith(agent::UserMessage::text(
                 OUTPUT_LIMIT_CONTINUATION,

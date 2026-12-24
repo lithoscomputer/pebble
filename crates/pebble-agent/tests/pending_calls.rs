@@ -656,27 +656,21 @@ async fn resumed_calls_keep_the_order_their_whole_round_needs() {
 /// side of it.
 #[tokio::test]
 async fn a_pending_call_keeps_the_order_its_round_needs() {
-    // Whether the call to `device` is itself the one that must keep its place.
-    for is_device_ordered in [false, true] {
+    for (device, later) in [
+        (ToolScheduling::Concurrent, ToolScheduling::Sequential),
+        (ToolScheduling::Sequential, ToolScheduling::Concurrent),
+    ] {
         let fixture = Fixture::new();
         let runs = Arc::default();
-        let other = if is_device_ordered {
-            counting("later", &runs)
-        } else {
-            counting("later", &runs).with_scheduling(ToolScheduling::Sequential)
-        };
         let model = ScriptedModel {
             responses: Mutex::new([asks_for(&["device", "later"]), answer("done")].into()),
             requests:  Arc::clone(&fixture.requests),
         };
-        let device = counting("device", &fixture.device);
-        let device = if is_device_ordered {
-            device.with_scheduling(ToolScheduling::Sequential)
-        } else {
-            device
-        };
         let mut agent = Agent::builder(model, "test/model")
-            .tools([device, other])
+            .tools([
+                counting("device", &fixture.device).with_scheduling(device),
+                counting("later", &runs).with_scheduling(later),
+            ])
             .tool_middleware(Arc::new(Gate {
                 open: Arc::clone(&fixture.open),
             }))

@@ -7,7 +7,9 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use lithos_llm::Client;
-use lithos_llm::types::{ContentPart, ErrorKind as LlmErrorKind, ToolCall, ToolChoice, ToolResult};
+use lithos_llm::types::{
+    ContentPart, ErrorKind as LlmErrorKind, FinishReason, ToolCall, ToolChoice, ToolResult,
+};
 use pebble_agent::{
     AgentError, PromptLimit, SessionId, SessionScope, ToolCallRequest, ToolScheduling,
     ToolSystemError,
@@ -22,7 +24,7 @@ use pebble_coding_agent::state::{
 use pebble_coding_agent::test_support::{
     FixedPermission, MockEnvironment, ScriptedCall, ScriptedCompletion, ScriptedFailure,
     ScriptedProvider, client_from, multi_tool_call_response, scripted_client, text_response,
-    tool_call_response,
+    tool_call_response, with_finish_reason,
 };
 use pebble_coding_agent::tools::{
     ApprovalDecision, PermissionMiddleware, RegisteredTool, ToolApprovalService, ToolPermission,
@@ -762,6 +764,53 @@ async fn a_prompt_continued_in_the_same_process_keeps_its_budget() {
     );
     assert_eq!(provider.call_count(), 6);
     shut_down(agent).await;
+}
+
+/// A cut answer earns one continuation in a prompt, however many processes run
+/// it and however often the request after it fails.
+#[tokio::test]
+async fn a_cut_answer_is_continued_once_across_processes() {
+    let cut = |text| {
+        ScriptedCall::response(with_finish_reason(
+            text_response(text),
+            FinishReason::Length,
+        ))
+    };
+    let first = Timeline::default();
+    let (client, _) = scripted_client(vec![
+        cut("part one"),
+        ScriptedCall::Failure(ScriptedFailure::terminal(
+            LlmErrorKind::InvalidRequest,
+            "refused",
+        )),
+        cut("part two"),
+        ScriptedCall::response(text_response("the short of it")),
+    ]);
+    let mut agent = build(client, &first).await;
+    let session_id = agent.session().session_id().clone();
+    assert!(agent.prompt("go").await.result.is_err());
+    let held = entries(&first.all());
+
+    let limit = Some(PromptLimit::OutputTokens);
+    assert_eq!(agent.continue_prompt().await.limit, limit, "same process");
+    shut_down(agent).await;
+
+    let record = SessionRecord::from_log(&session_id, held).expect("the log opened the session");
+    let (client, provider) = scripted_client(vec![
+        cut("part two"),
+        ScriptedCall::response(text_response("the short of it")),
+    ]);
+    let mut successor = resume(client, record)
+        .build()
+        .await
+        .expect("the record resumes");
+    let report = successor.continue_prompt().await;
+    assert_eq!(report.limit, limit, "next process");
+    assert_eq!(
+        provider.requests()[1].tool_choice(),
+        Some(&ToolChoice::None)
+    );
+    shut_down(successor).await;
 }
 
 /// The clock is paused, so the time a prompt takes is the time it is allowed.
