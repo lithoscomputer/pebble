@@ -338,9 +338,10 @@ ownership and do not have to match.
 An answer that stops at the model's output limit is not replayed: the same
 request would stop at the same place. Pebble keeps the answer as far as it got,
 emits an `output_limit` warning, and asks the model once, in a user turn the
-event stream attributes to the agent, to continue from where it stopped. A
-second cut in the same prompt is reported and left as it stands, and so is a cut
-in a wrap-up answer. A tool call
+event stream attributes to the agent, to continue from where it stopped. After a
+second cut in the same prompt, the prompt [wraps up](#prompt-budgets) with
+`PromptLimit::OutputTokens`, and the model is asked for a short final answer. A
+cut in a wrap-up answer is reported and left as it stands. A tool call
 the limit cut short never reaches pebble: `lithos-llm` drops it and reports a
 `truncated_tool_call` warning, which pebble passes on as a `Warning` event.
 
@@ -375,7 +376,8 @@ The prompt fails when the wrap-up produces no answer, which includes a response
 without text. A model that asks for tools anyway, which some providers cannot
 prevent, has those calls recorded as `Cancelled` without running. The error
 names the limit: `Error::ToolRoundsExhausted`,
-`Error::Interrupted(InterruptReason::TurnLimit)`, or
+`Error::Interrupted(InterruptReason::TurnLimit)`,
+`Error::Interrupted(InterruptReason::OutputLimit)`, or
 `Error::Interrupted(InterruptReason::WallClockTimeout)`, which is also how a
 wrap-up that takes too long ends. The agent stays open either way. If the
 wrap-up request itself failed, `continue_prompt` asks for the answer again, in

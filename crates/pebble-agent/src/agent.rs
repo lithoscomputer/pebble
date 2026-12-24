@@ -1280,6 +1280,10 @@ impl Agent {
                         if prompt_cancel.is_cancelled() {
                             return Err(AgentError::Aborted);
                         }
+                        if let AfterAnswerAction::WrapUp(limit) = &boundary_action {
+                            self.control.reach_limit(Some(*limit));
+                            continue;
+                        }
                         if self.control.has_reached_limit() {
                             // A message the stage handed over before the time
                             // ran out is input the wrap-up still answers.
@@ -1296,7 +1300,7 @@ impl Agent {
                             continue;
                         }
                         match boundary_action {
-                            AfterAnswerAction::Complete => {}
+                            AfterAnswerAction::Complete | AfterAnswerAction::WrapUp(_) => {}
                             AfterAnswerAction::Continue => continue,
                             AfterAnswerAction::ContinueWith(message) => {
                                 self.commit_user_message(message);

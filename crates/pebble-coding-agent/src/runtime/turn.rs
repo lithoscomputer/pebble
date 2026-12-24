@@ -492,27 +492,30 @@ impl CodingAgentBridge {
     /// The answer as far as it got is already committed, so the request is one
     /// more user turn on top of it. Every cut is reported as a warning; only
     /// the first [`MAX_OUTPUT_LIMIT_CONTINUATIONS`] in a prompt earn a
-    /// continuation, and after that the answer stands as it is.
-    fn continue_after_output_limit(&self) -> Option<agent::UserMessage> {
+    /// continuation, and after that the prompt wraps up.
+    fn after_output_limit(&self) -> agent::AfterAnswerAction {
         let continued = self
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .continue_after_output_limit();
-        self.report_output_limit(continued);
-        continued.then(|| agent::UserMessage::text(OUTPUT_LIMIT_CONTINUATION))
+        if continued {
+            self.report_output_limit("asking it to continue", true);
+            agent::AfterAnswerAction::ContinueWith(agent::UserMessage::text(
+                OUTPUT_LIMIT_CONTINUATION,
+            ))
+        } else {
+            self.report_output_limit("asking for a short final answer", false);
+            agent::AfterAnswerAction::WrapUp(agent::PromptLimit::OutputTokens)
+        }
     }
 
-    /// Warns that the output limit cut an answer short, and whether the model
-    /// is asked to continue it.
-    fn report_output_limit(&self, continued: bool) {
+    /// Warns that the output limit cut an answer short, what follows, and
+    /// whether the model is asked to continue that answer.
+    fn report_output_limit(&self, what_follows: &str, continued: bool) {
         self.emit(CodingEvent::Warning {
             kind:    OUTPUT_LIMIT_WARNING.to_owned(),
-            message: if continued {
-                "The answer stopped at the model's output limit; asking it to continue".to_owned()
-            } else {
-                "The answer stopped at the model's output limit; leaving it as it stands".to_owned()
-            },
+            message: format!("The answer stopped at the model's output limit; {what_follows}"),
             details: serde_json::json!({
                 "max_output_tokens": max_output_tokens(&self.config, &self.model_context.facts),
                 "continued": continued,
@@ -963,7 +966,7 @@ impl agent::AgentLifecycle for CodingAgentBridge {
     ) -> StdResult<agent::ConversationUpdate, agent::LifecycleError> {
         // No `after_answer` stage follows a wrap-up, so its cut is reported here.
         if self.limit().is_some() && response.finish_reason == FinishReason::Length {
-            self.report_output_limit(false);
+            self.report_output_limit("leaving it as it stands", false);
         }
         // Do not run tools until the response that requested them is durable.
         self.flush_events().await?;
@@ -1015,10 +1018,8 @@ impl agent::AgentLifecycle for CodingAgentBridge {
         response: &Response,
         cancel: &CancellationToken,
     ) -> StdResult<agent::AfterAnswerAction, agent::LifecycleError> {
-        if response.finish_reason == FinishReason::Length
-            && let Some(continuation) = self.continue_after_output_limit()
-        {
-            return Ok(agent::AfterAnswerAction::ContinueWith(continuation));
+        if response.finish_reason == FinishReason::Length {
+            return Ok(self.after_output_limit());
         }
         let Some(supervisor) = self.subagents.as_ref() else {
             return Ok(agent::AfterAnswerAction::Complete);
@@ -1213,6 +1214,9 @@ impl CodingRuntime {
                     }
                     agent::PromptLimit::WallClock => {
                         Error::Interrupted(InterruptReason::WallClockTimeout)
+                    }
+                    agent::PromptLimit::OutputTokens => {
+                        Error::Interrupted(InterruptReason::OutputLimit)
                     }
                 };
                 self.check_pump().await?;

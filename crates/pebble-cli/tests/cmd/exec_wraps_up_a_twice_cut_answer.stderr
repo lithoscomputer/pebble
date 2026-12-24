@@ -1,0 +1,17 @@
+[ask] gpt-5.4
+Part one,
+[turn] 15 tokens, 0 tool call(s)
+[warning] output_limit: The answer stopped at the model's output limit; asking it to continue
+[ask] gpt-5.4
+ part two,
+[turn] 15 tokens, 0 tool call(s)
+[warning] output_limit: The answer stopped at the model's output limit; asking for a short final answer
+[limit] output limit reached; asking for a final answer
+[ask] gpt-5.4
+The short of it.
+[turn] 15 tokens, 0 tool call(s)
+
+turns:  3
+tools:  0 call(s), 0 failed
+tokens: 30 in, 15 out, 0 reasoning, 0 cached (45 total)
+cost:   $0.0003

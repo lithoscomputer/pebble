@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::SessionScope;
 use crate::agent::UserMessage;
+use crate::limit::PromptLimit;
 use crate::tool::ToolCatalog;
 
 /// What the agent does after a model turn answers without tool calls.
@@ -23,6 +24,9 @@ pub enum AfterAnswerAction {
     Continue,
     /// Commit another user message and start another model turn.
     ContinueWith(UserMessage),
+    /// Ask for a wrap-up answer because the prompt reached this limit. A limit
+    /// it had already reached stands.
+    WrapUp(PromptLimit),
 }
 
 /// An immutable view of the conversation at one model turn.
