@@ -128,6 +128,11 @@ pub enum AgentEvent {
         /// The session-wide interrupt generation, counted from one.
         generation: u64,
     },
+    /// The prompt stopped until steering arrives, because it was interrupted
+    /// or [parked](crate::AgentControlHandle::park_for_steer).
+    PromptParked,
+    /// A parked prompt goes on, or was aborted while it waited.
+    PromptResumed,
     /// The prompt reached a limit before the model had answered. The next
     /// model request is the wrap-up, which rules out tool calls, and nothing
     /// follows its answer.

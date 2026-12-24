@@ -13,6 +13,7 @@ use lithos_llm::types::{
 };
 use pebble_agent as agent;
 use serde_json::Value;
+use tokio::sync::Notify;
 use tokio::time::Instant as ClockInstant;
 use tokio_util::sync::CancellationToken;
 
@@ -130,8 +131,11 @@ pub(super) struct ConversationState {
     /// What this prompt has used. Its time is what it ran before
     /// `running_since`.
     pub(super) used: PromptUse,
-    /// When this process started to run the prompt, while it does.
+    /// When this process started to run the prompt, while it does. A parked
+    /// prompt waits for a person, so it is not running.
     running_since: Option<ClockInstant>,
+    /// Told when `running_since` is set again.
+    pub(super) clock_started: Arc<Notify>,
     /// What an unfinished prompt used that new input is to replace. It stands
     /// until that input is committed, which it may never be.
     replacing: Option<PromptUse>,
@@ -166,6 +170,7 @@ impl ConversationState {
             boundary_error: None,
             used: PromptUse::default(),
             running_since: None,
+            clock_started: Arc::default(),
             replacing: None,
         }
     }
@@ -181,7 +186,7 @@ impl ConversationState {
             let used = mem::take(&mut self.used);
             self.replacing = (!self.is_answered()).then_some(used);
         }
-        self.running_since = Some(ClockInstant::now());
+        self.start_clock();
         self.totals = PromptTotals::default();
         self.compaction_failed = false;
         self.pending_task_reminder = None;
@@ -211,8 +216,7 @@ impl ConversationState {
     }
 
     pub(super) fn finish_prompt_timing(&mut self) {
-        self.used.time_used = self.time_used();
-        self.running_since = None;
+        self.stop_clock();
         self.finish_inference();
         self.finish_tool_timing();
     }
@@ -344,6 +348,20 @@ impl ConversationState {
                 self.history.turns().last(),
                 None | Some(Message::Assistant { .. })
             )
+    }
+
+    fn start_clock(&mut self) {
+        self.running_since = Some(ClockInstant::now());
+        self.clock_started.notify_waiters();
+    }
+
+    fn stop_clock(&mut self) {
+        self.used.time_used = self.time_used();
+        self.running_since = None;
+    }
+
+    pub(super) const fn is_clock_running(&self) -> bool {
+        self.running_since.is_some()
     }
 
     /// How long the prompt has run, over every process that ran it.
@@ -872,6 +890,16 @@ impl agent::EventProjection for CodingAgentBridge {
                     generation: *generation,
                 });
             }
+            agent::AgentEvent::PromptParked => self
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .stop_clock(),
+            agent::AgentEvent::PromptResumed => self
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .start_clock(),
             agent::AgentEvent::LimitReached { limit } => {
                 let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                 // Running out of time cuts the round short, like an interrupt.

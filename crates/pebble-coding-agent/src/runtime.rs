@@ -1292,18 +1292,12 @@ impl CodingRuntime {
     /// session stays open, and the next prompt gets a fresh budget.
     ///
     /// A prompt that continues has what it left of both, and one that is
-    /// already wrapping up is not asked to again.
+    /// already wrapping up is not asked to again. Neither runs down while the
+    /// prompt is parked.
     fn start_wall_clock_timer(&self, prompt_cancel: &CancellationToken) -> Option<WallClockTimer> {
         let timeout = self.config.wall_clock_timeout?;
-        let (time_used, wrapping_up) = {
-            let conversation = self.conversation();
-            (conversation.time_used(), conversation.used.limit.is_some())
-        };
-        let deadline = sleep(
-            timeout
-                .saturating_add(WRAP_UP_GRACE)
-                .saturating_sub(time_used),
-        );
+        let wrapping_up = self.conversation().used.limit.is_some();
+        let conversation = Arc::clone(&self.conversation);
         let stop = CancellationToken::new();
         let cancel = prompt_cancel.clone();
         let reason = self.interrupt_reason_handle();
@@ -1312,12 +1306,12 @@ impl CodingRuntime {
         let task = tokio::spawn(async move {
             let expire = async {
                 if !wrapping_up {
-                    sleep(timeout.saturating_sub(time_used)).await;
+                    time_is_used(&conversation, timeout).await;
                     // A prompt that has not reached its loop wraps up when it
                     // does.
                     control.wrap_up(PromptLimit::WallClock);
                 }
-                deadline.await;
+                time_is_used(&conversation, timeout.saturating_add(WRAP_UP_GRACE)).await;
             };
             tokio::select! {
                 () = watched.cancelled() => {}
@@ -1679,6 +1673,28 @@ impl Drop for WallClockTimer {
     fn drop(&mut self) {
         self.stop.cancel();
         self.task.abort();
+    }
+}
+
+/// Waits until the prompt has run for `limit`.
+async fn time_is_used(conversation: &Mutex<ConversationState>, limit: Duration) {
+    loop {
+        let (left, is_running, clock_started) = {
+            let conversation = conversation.lock().unwrap_or_else(PoisonError::into_inner);
+            (
+                limit.saturating_sub(conversation.time_used()),
+                conversation.is_clock_running(),
+                Arc::clone(&conversation.clock_started).notified_owned(),
+            )
+        };
+        if left.is_zero() {
+            return;
+        }
+        if is_running {
+            sleep(left).await;
+        } else {
+            clock_started.await;
+        }
     }
 }
 

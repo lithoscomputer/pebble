@@ -667,6 +667,54 @@ async fn a_wrap_up_that_takes_too_long_ends_with_the_budget_as_its_reason() {
     assert_eq!(session.state(), CodingAgentState::Idle);
 }
 
+/// A budget of 10 seconds. The person interrupts after 4 and comes back an hour
+/// later, and again in the wrap-up, after 20 of its 60 seconds.
+#[tokio::test(start_paused = true)]
+async fn time_does_not_run_out_while_an_interrupted_prompt_waits() {
+    let (mut session, provider) = TestSession::new(vec![ScriptedCall::PendingOpen; 4])
+        .options(CodingAgentOptions {
+            wall_clock_timeout: Some(Duration::from_secs(10)),
+            ..CodingAgentOptions::default()
+        })
+        .build();
+    let control = session.control_handle();
+    let asked = Arc::clone(&provider);
+    let started = Instant::now();
+    let hour = Duration::from_secs(3_600);
+    let controller = tokio::spawn(async move {
+        // Interrupted while working, then steered: 6 seconds are left, and then
+        // the wrap-up is asked for.
+        for (running, requests) in [(4, 1), (6 + 20, 3)] {
+            sleep(Duration::from_secs(running)).await;
+            assert_eq!(asked.call_count(), requests);
+            assert!(control.interrupt());
+            sleep(hour).await;
+            assert!(control.is_paused());
+            assert_eq!(
+                asked.call_count(),
+                requests,
+                "nothing starts while it waits"
+            );
+            control.steer("carry on");
+        }
+    });
+
+    let error = session
+        .prompt("start")
+        .await
+        .expect_err("the wrap-up never arrives");
+    controller.await.expect("the controller finishes");
+
+    assert!(
+        matches!(error, Error::Interrupted(InterruptReason::WallClockTimeout)),
+        "{error:?}"
+    );
+    assert_eq!(started.elapsed().as_secs(), 2 * hour.as_secs() + 70);
+    // Each steer opened one request, and running out of time one more.
+    assert_eq!(provider.call_count(), 4);
+    assert_eq!(session.last_prompt_limit(), Some(PromptLimit::WallClock));
+}
+
 // --- The turn budget ---
 
 #[tokio::test]

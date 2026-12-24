@@ -382,6 +382,11 @@ budgets. When the time runs out, the round in progress is cancelled first and
 every tool call in it gets its result; an answer that is already in stands as it
 is.
 
+An interrupted prompt stays stopped until it is steered. The wall-clock timeout
+does not run down while it waits, so no wrap-up is asked for in the meantime, and
+the steered prompt goes on with the time it had left. An application that gives up
+waiting ends the prompt with `abort`.
+
 The prompt fails when the wrap-up produces no answer, which includes a response
 without text. A model that asks for tools anyway, which some providers cannot
 prevent, has those calls recorded as `Cancelled` without running. The error
