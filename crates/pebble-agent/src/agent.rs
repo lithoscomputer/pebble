@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::SessionScope;
 use crate::control::{AgentControlHandle, CompletionReadiness, Control};
-use crate::conversation::{ConversationProjection, RoundProgress};
+use crate::conversation::{ConversationProjection, PromptProgress, RoundProgress};
 use crate::error::{AgentBuildError, AgentError, Result};
 use crate::event::{AgentEvent, EventHub, EventProjection, FirstOutputKind};
 use crate::integration::{StreamObserver, StreamOutcome, stream_response};
@@ -135,14 +135,6 @@ impl From<&str> for UserMessage {
     }
 }
 
-/// What one prompt has done so far.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct PromptProgress {
-    turns:       usize,
-    tool_calls:  usize,
-    tool_rounds: usize,
-}
-
 /// Where one run of the loop starts.
 enum PromptStart {
     /// New input to commit first.
@@ -200,11 +192,11 @@ pub struct AgentConfig {
     ///
     /// A tool round is one model turn that asks for tools, followed by the
     /// execution of those calls; it is not a count of individual calls. The
-    /// budget covers one call to [`Agent::prompt`] or
-    /// [`Agent::continue_prompt`], queued follow-up input included, and starts
-    /// over with the next one. [`Agent::resume_prompt`] goes on with the budget
-    /// of the prompt it resumes. A new agent does not know what an earlier one
-    /// used, so give it this limit less [`PromptOutcome::tool_round_count`].
+    /// budget covers one call to [`Agent::prompt`], queued follow-up input
+    /// included, and starts over with the next one. [`Agent::resume_prompt`]
+    /// and [`Agent::continue_prompt`] go on with what the prompt has left. A
+    /// new agent does not know what an earlier one used, so tell it with
+    /// [`AgentBuilder::prompt_progress`].
     ///
     /// Once the limit is reached the prompt wraps up:
     /// [`AgentEvent::LimitReached`] is emitted, a user turn tells the model
@@ -222,9 +214,7 @@ pub struct AgentConfig {
     /// A model turn is one model response, whether or not it asks for tools.
     /// A prompt that would need another one wraps up as it does under
     /// [`max_tool_rounds`](Self::max_tool_rounds), and carries on across a
-    /// resume the same way: give a new agent this limit less
-    /// [`PromptOutcome::turn_count`]. The wrap-up request comes on top of this
-    /// limit.
+    /// resume the same way. The wrap-up request comes on top of this limit.
     pub max_turns:         Option<usize>,
     /// Events held for each live subscriber.
     pub event_capacity:    usize,
@@ -258,6 +248,7 @@ pub struct AgentBuilder {
     system_prompt:    String,
     messages:         Vec<Message>,
     round_progress:   Option<RoundProgress>,
+    prompt_progress:  PromptProgress,
     tools:            Vec<Tool>,
     tool_service:     Option<Arc<dyn ToolService>>,
     tool_middleware:  Vec<Arc<dyn ToolMiddleware>>,
@@ -277,6 +268,7 @@ impl AgentBuilder {
             system_prompt:    String::new(),
             messages:         Vec::new(),
             round_progress:   None,
+            prompt_progress:  PromptProgress::default(),
             tools:            Vec::new(),
             tool_service:     None,
             tool_middleware:  Vec::new(),
@@ -337,6 +329,21 @@ impl AgentBuilder {
     /// Ignored when the history does not end with an unfinished tool round.
     pub fn round_progress(mut self, progress: RoundProgress) -> Self {
         self.round_progress = Some(progress);
+        self
+    }
+
+    /// Says what the unfinished prompt in the history given to
+    /// [`messages`](Self::messages) has already used of its limits.
+    ///
+    /// [`Agent::continue_prompt`] and [`Agent::resume_prompt`] count on from
+    /// here, so the prompt has the model turns and tool rounds it had left. A
+    /// round the history leaves open is one of those counted, and finishing it
+    /// does not count it again. [`Agent::prompt`] starts a new prompt, which
+    /// has used nothing.
+    ///
+    /// Without this, only an open round whose calls this agent runs counts.
+    pub fn prompt_progress(mut self, progress: PromptProgress) -> Self {
+        self.prompt_progress = progress;
         self
     }
 
@@ -452,7 +459,7 @@ impl AgentBuilder {
             control: self
                 .control
                 .map_or_else(Control::new, |handle| handle.control()),
-            paused: PromptProgress::default(),
+            progress: self.prompt_progress,
         })
     }
 }
@@ -548,9 +555,17 @@ impl PromptOutcome {
             .unwrap_or_default()
     }
 
+    /// What the prompt has used, for the agent that continues it when that is
+    /// not this one.
+    #[must_use]
+    pub const fn progress(&self) -> PromptProgress {
+        self.progress
+    }
+
     /// The number of model turns completed for this prompt.
     ///
-    /// Like the other counts, this goes on across a resume on the same agent.
+    /// Like the other counts, this goes on when the prompt is resumed or
+    /// continued.
     #[must_use]
     pub const fn turn_count(&self) -> usize {
         self.progress.turns
@@ -596,9 +611,9 @@ pub struct Agent {
     config:         AgentConfig,
     events:         EventHub,
     control:        Arc<Control>,
-    /// How far the prompt with pending calls got, for the call that resumes
+    /// What the last prompt has used, for the call that resumes or continues
     /// it.
-    paused:         PromptProgress,
+    progress:       PromptProgress,
 }
 
 impl Agent {
@@ -705,6 +720,7 @@ impl Agent {
         }
         self.messages.clear();
         self.round_progress = None;
+        self.progress = PromptProgress::default();
         self.control.clear_queues();
         true
     }
@@ -789,6 +805,13 @@ impl Agent {
     /// to completion exactly as [`prompt`](Self::prompt) would, follow-ups
     /// included. Tool calls that already have their results are not run again.
     ///
+    /// The prompt has the model turns and tool rounds it had left, on the agent
+    /// that ran it before or on one built with
+    /// [`AgentBuilder::prompt_progress`]. With none left, it is asked to wrap
+    /// up. If it was asked before and the request failed, use
+    /// [`continue_wrap_up_with_cancellation`] instead, which does not ask
+    /// twice.
+    ///
     /// A conversation built with [`AgentBuilder::round_progress`] may also end
     /// in the middle of a tool round. The round is finished first, and it
     /// counts toward [`AgentConfig::max_tool_rounds`]. If some of its calls are
@@ -802,6 +825,8 @@ impl Agent {
     /// Returns [`AgentError::NothingToContinue`] when the conversation is
     /// empty or ends with the model's own message and no open round, and
     /// otherwise fails as `prompt` does.
+    ///
+    /// [`continue_wrap_up_with_cancellation`]: Self::continue_wrap_up_with_cancellation
     pub async fn continue_prompt(&mut self) -> Result<PromptOutcome> {
         self.prompt_inner(PromptStart::Continue, None).await
     }
@@ -843,7 +868,7 @@ impl Agent {
     /// Turn numbers and the limits go on from where this agent left them, and a
     /// limit the prompt has already reached still stands: once the calls have
     /// their results, the model is asked only for its wrap-up answer.
-    /// [`AgentConfig::max_tool_rounds`] says what to do for a new agent.
+    /// A new agent learns them from [`AgentBuilder::prompt_progress`].
     /// Dropping the future after work starts permanently closes the agent, as
     /// with `prompt`.
     ///
@@ -1023,8 +1048,7 @@ impl Agent {
         start: PromptStart,
         prompt_cancel: &CancellationToken,
     ) -> Result<PromptOutcome> {
-        let recovering = self.round_progress.is_some();
-        if recovering {
+        if self.round_progress.is_some() {
             let run_unstarted = matches!(start, PromptStart::Continue | PromptStart::Resume(_));
             self.recover_round(run_unstarted, prompt_cancel).await?;
         }
@@ -1033,26 +1057,22 @@ impl Agent {
         let mut next_message = None;
         let mut answers = Vec::new();
         match start {
-            PromptStart::Message(message) => next_message = Some(message),
+            PromptStart::Message(message) => {
+                self.progress = PromptProgress::default();
+                next_message = Some(message);
+            }
             PromptStart::Continue => {}
             PromptStart::WrapUp(limit) => wrap_up = Some(limit),
             PromptStart::Resume(given) => answers = given,
         }
         let calls = self.pending_calls();
-        // What was paused belongs to this prompt only if an open round links
-        // the two.
-        let mut progress = if recovering || !calls.is_empty() {
-            self.paused
-        } else {
-            PromptProgress::default()
-        };
         if !calls.is_empty() {
-            let turn = progress.turns.saturating_sub(1);
+            let turn = self.progress.turns.saturating_sub(1);
             let pending_calls = self
                 .resume_round(turn, calls, answers, prompt_cancel)
                 .await?;
             if !pending_calls.is_empty() {
-                return Ok(self.pause(pending_calls, progress));
+                return Ok(self.pause(pending_calls));
             }
         }
 
@@ -1081,7 +1101,7 @@ impl Agent {
                 }
                 // Read after the round opened, so a limit reached from outside
                 // either shows here or cancels this round.
-                let reached = self.limit_after(progress);
+                let reached = self.limit_reached();
                 if let Some(limit) = self.control.reach_limit(reached)
                     && wrap_up.is_none()
                 {
@@ -1093,7 +1113,7 @@ impl Agent {
                     let context = TurnContext::new(
                         &self.session,
                         &self.model,
-                        progress.turns,
+                        self.progress.turns,
                         &self.messages,
                     );
                     let prepared = lifecycle.before_model(context, &round_cancel).await;
@@ -1112,12 +1132,12 @@ impl Agent {
                         .map_err(|source| AgentError::Lifecycle { source })?;
                 }
 
-                let tools = self.discover_tools(progress.turns).await?;
+                let tools = self.discover_tools(self.progress.turns).await?;
                 if let Some(lifecycle) = self.lifecycle.clone() {
                     let context = TurnContext::new(
                         &self.session,
                         &self.model,
-                        progress.turns,
+                        self.progress.turns,
                         &self.messages,
                     );
                     let prepared = lifecycle
@@ -1138,7 +1158,7 @@ impl Agent {
                     let context = TurnContext::new(
                         &self.session,
                         &self.model,
-                        progress.turns,
+                        self.progress.turns,
                         &self.messages,
                     );
                     tokio::select! {
@@ -1162,7 +1182,7 @@ impl Agent {
                     wrap_up.is_some(),
                 )?;
                 self.emit(AgentEvent::TurnStarted {
-                    turn: progress.turns,
+                    turn: self.progress.turns,
                 });
                 self.emit(AgentEvent::ModelRequestStarted {
                     model:   self.model.clone(),
@@ -1179,8 +1199,8 @@ impl Agent {
                         continue;
                     }
                 };
-                let turn = progress.turns;
-                progress.turns += 1;
+                let turn = self.progress.turns;
+                self.progress.add_response(&response);
 
                 self.make_call_ids_unique(&mut response);
                 self.commit_assistant_message(&response);
@@ -1323,8 +1343,6 @@ impl Agent {
                     }
                     return Err(AgentError::NoWrapUpAnswer { limit });
                 }
-                progress.tool_rounds += 1;
-                progress.tool_calls += calls.len();
 
                 let execution = self
                     .execute_tools(turn, &calls, &calls, &tools, prompt_cancel, &round_cancel)
@@ -1334,7 +1352,7 @@ impl Agent {
                 // A steer or an abort that lands from here on finds the round
                 // over. Steering stays queued for the call that resumes it.
                 if !pending_calls.is_empty() {
-                    return Ok(self.pause(pending_calls, progress));
+                    return Ok(self.pause(pending_calls));
                 }
 
                 if prompt_cancel.is_cancelled() {
@@ -1351,7 +1369,7 @@ impl Agent {
                 next_message = Some(
                     self.prepare_follow_up(
                         follow_up,
-                        progress.turns.saturating_sub(1),
+                        self.progress.turns.saturating_sub(1),
                         prompt_cancel,
                     )
                     .await?,
@@ -1360,10 +1378,10 @@ impl Agent {
             }
 
             return Ok(PromptOutcome {
-                response: Some(final_response),
+                response:      Some(final_response),
                 pending_calls: Vec::new(),
-                progress,
-                limit: wrap_up,
+                progress:      self.progress,
+                limit:         wrap_up,
             });
         }
     }
@@ -1371,7 +1389,7 @@ impl Agent {
     /// Finishes the tool round a previous process left open, except for its
     /// pending calls, which stay open for [`resume_round`](Self::resume_round).
     ///
-    /// Without `run_unstarted`, or when the round budget is zero, the calls
+    /// Without `run_unstarted`, or when the round is over the budget, the calls
     /// that never started are answered as `Cancelled`.
     async fn recover_round(
         &mut self,
@@ -1379,7 +1397,9 @@ impl Agent {
         prompt_cancel: &CancellationToken,
     ) -> Result<()> {
         let calls = pending_calls(&self.messages);
-        let run = run_unstarted && self.config.max_tool_rounds != Some(0);
+        // The round is in the count already, unless nobody kept one.
+        let rounds = self.progress.tool_rounds.max(1);
+        let run = run_unstarted && self.config.max_tool_rounds.is_none_or(|max| rounds <= max);
         let round_cancel = self.control.round_cancel().child_token();
         if !run {
             round_cancel.cancel();
@@ -1389,39 +1409,38 @@ impl Agent {
             .iter()
             .filter(|call| run && progress.is_some_and(|progress| progress.is_unstarted(&call.id)))
             .count();
+        let turn = self.progress.turns.saturating_sub(1);
         let tools = if ran == 0 {
             ToolCatalog::default()
         } else {
-            self.discover_unless_cancelled(0, &round_cancel)
+            self.discover_unless_cancelled(turn, &round_cancel)
                 .await?
                 .unwrap_or_default()
         };
         let round = last_round(&self.messages).0;
         let execution = self
-            .execute_tools(0, &calls, &round, &tools, prompt_cancel, &round_cancel)
+            .execute_tools(turn, &calls, &round, &tools, prompt_cancel, &round_cancel)
             .await;
         self.round_progress = None;
-        self.paused = PromptProgress {
-            turns:       0,
-            tool_calls:  ran,
-            tool_rounds: usize::from(ran > 0),
-        };
+        if ran > 0 && self.progress.tool_rounds == 0 {
+            self.progress.tool_rounds = 1;
+            self.progress.tool_calls = ran;
+        }
         let cancelled = prompt_cancel.is_cancelled() || round_cancel.is_cancelled();
         self.commit_answered(calls, execution, cancelled).map(drop)
     }
 
-    /// The configured limit a prompt that has come as far as `progress` has
-    /// reached.
-    fn limit_after(&self, progress: PromptProgress) -> Option<PromptLimit> {
+    /// The configured limit the prompt has reached.
+    fn limit_reached(&self) -> Option<PromptLimit> {
         let model_turns = self
             .config
             .max_turns
-            .filter(|max| progress.turns >= *max)
+            .filter(|max| self.progress.turns >= *max)
             .map(|max| PromptLimit::ModelTurns { max });
         let tool_rounds = self
             .config
             .max_tool_rounds
-            .filter(|max| progress.tool_rounds >= *max)
+            .filter(|max| self.progress.tool_rounds >= *max)
             .map(|max| PromptLimit::ToolRounds { max });
         model_turns.or(tool_rounds)
     }
@@ -1574,16 +1593,11 @@ impl Agent {
     }
 
     /// Ends this run of the loop with calls pending.
-    const fn pause(
-        &mut self,
-        pending_calls: Vec<ToolCall>,
-        progress: PromptProgress,
-    ) -> PromptOutcome {
-        self.paused = progress;
+    const fn pause(&self, pending_calls: Vec<ToolCall>) -> PromptOutcome {
         PromptOutcome {
             response: None,
             pending_calls,
-            progress,
+            progress: self.progress,
             limit: None,
         }
     }

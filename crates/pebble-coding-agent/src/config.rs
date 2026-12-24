@@ -461,9 +461,10 @@ impl CodingAgentOptions {
     /// A tool round is one model turn that asks for tools, followed by the
     /// execution of those calls; the limit is not a count of individual calls.
     /// The budget covers one call to
-    /// [`CodingAgent::prompt`](crate::CodingAgent::prompt) or
-    /// [`continue_prompt`](crate::CodingAgent::continue_prompt), queued
-    /// follow-ups included, and starts over with the next one.
+    /// [`CodingAgent::prompt`](crate::CodingAgent::prompt), queued follow-ups
+    /// included, and starts over with the next one.
+    /// [`continue_prompt`](crate::CodingAgent::continue_prompt) goes on with
+    /// what the prompt has left.
     ///
     /// Once `rounds` rounds have run, the prompt wraps up. The stream carries
     /// [`LimitReached`](crate::events::CodingEvent::LimitReached), a user turn

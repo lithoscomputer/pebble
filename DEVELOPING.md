@@ -62,7 +62,7 @@ mise run setup
 | `mise run check` | Run the routine verification gate |
 | `mise run check:nightly` | Run the extended verification gate |
 
-Run `mise run check` before opening a pull request.
+Run `mise run check` before pushing to `main` or opening a pull request.
 
 ## Running the example
 
