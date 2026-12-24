@@ -3229,12 +3229,15 @@ mod tests {
         assert_eq!(tool_choices(&requests).len(), 1);
     }
 
-    /// Steering during the wrap-up request reaches the model in a repeat of it.
-    /// The prompt has still reached its limit once.
+    /// Steering during the wrap-up request does not cut it short, or each
+    /// message would add a request after the limit.
     #[tokio::test]
-    async fn steering_the_wrap_up_repeats_it_without_tools() {
-        let (model, requests) =
-            ScriptedModel::recording([counting_call("call"), text_response("wrapped up")]);
+    async fn steering_during_the_wrap_up_waits_for_the_next_prompt() {
+        let (model, requests) = ScriptedModel::recording([
+            counting_call("call"),
+            text_response("wrapped up"),
+            text_response("brief"),
+        ]);
         // Projection runs inside the loop, so the steer lands before the
         // wrap-up request opens its stream.
         let control = AgentControlHandle::detached();
@@ -3267,20 +3270,16 @@ mod tests {
         assert_eq!(outcome.text(), "wrapped up");
         assert_eq!(outcome.limit(), Some(PromptLimit::ModelTurns { max: 1 }));
         assert_eq!(limits_reached(&drained(&mut events)).len(), 1);
-        assert_eq!(
-            tool_choices(&requests).last(),
-            Some(&Some(ToolChoice::None))
-        );
+        assert_eq!(tool_choices(&requests), [
+            Some(ToolChoice::Auto),
+            Some(ToolChoice::None)
+        ]);
+        assert_eq!(agent.control_handle().pending_steering(), 1);
+
+        let next = agent.prompt("more").await.expect("the prompt succeeds");
+        assert_eq!(next.text(), "brief");
         let texts: Vec<_> = agent.messages().iter().map(message_text_content).collect();
-        assert_eq!(
-            texts
-                .iter()
-                .filter(|text| text.contains("limit of 1"))
-                .count(),
-            1,
-            "{texts:?}"
-        );
-        assert!(texts.contains(&"be brief".to_owned()), "{texts:?}");
+        assert_eq!(texts[texts.len() - 3..], ["more", "be brief", "brief"]);
     }
 
     #[tokio::test]
