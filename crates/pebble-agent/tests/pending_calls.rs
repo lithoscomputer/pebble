@@ -1108,3 +1108,40 @@ async fn a_pending_call_that_started_again_can_be_lost() {
     assert_eq!(outcome.text(), "done");
     assert_eq!(fates(successor.messages()), [fate("call_0", "lost")]);
 }
+
+#[tokio::test]
+async fn an_answered_exclusive_call_still_keeps_its_peers_from_running() {
+    let fixture = Fixture::new();
+    let ask = counting("ask", &Arc::default()).with_scheduling(ToolScheduling::ExclusiveRound);
+    let calls = ["ask", "local"]
+        .map(|name| ContentPart::ToolCall(ToolCall::function(name, name, json!({}))));
+    let answered = ToolResult {
+        tool_call_id: "ask".to_owned(),
+        name:         Some("ask".to_owned()),
+        content:      vec![ContentPart::Text {
+            text: "yes".to_owned(),
+        }],
+        is_error:     false,
+    };
+    let mut agent = fixture
+        .builder([answer("done")])
+        .tools([ask])
+        .messages([
+            Message::text(Role::User, "work"),
+            Message::new(Role::Assistant, calls),
+            Message::new(Role::Tool, [ContentPart::ToolResult(answered)]),
+        ])
+        .round_progress(RoundProgress::default())
+        .build()
+        .expect("the agent builds");
+
+    let outcome = agent.continue_prompt().await.expect("the prompt continues");
+
+    assert_eq!(outcome.text(), "done");
+    assert_eq!(fixture.local.load(Ordering::SeqCst), 0);
+    let results = results(agent.messages());
+    assert!(
+        matches!(&results[1], (id, _, true) if id == "local"),
+        "{results:?}"
+    );
+}

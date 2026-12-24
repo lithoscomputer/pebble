@@ -135,6 +135,10 @@ pub(super) struct ConversationState {
     time_used: Duration,
     /// When this process started to run the prompt, while it does.
     running_since: Option<ClockInstant>,
+    /// The limit and the time used of an unfinished prompt that new input is to
+    /// replace. They stand until that input is committed, which it may never
+    /// be.
+    replacing: Option<(Option<agent::PromptLimit>, Duration)>,
 }
 
 impl ConversationState {
@@ -168,6 +172,7 @@ impl ConversationState {
             limit: None,
             time_used: Duration::ZERO,
             running_since: None,
+            replacing: None,
         }
     }
 
@@ -175,7 +180,12 @@ impl ConversationState {
     /// projection. A prompt that continues keeps the limit it reached and the
     /// time it has used.
     pub(super) fn begin_prompt(&mut self, continues: bool) {
+        if let Some((limit, time_used)) = self.replacing.take() {
+            self.limit = limit;
+            self.time_used = time_used;
+        }
         if !continues || self.is_answered() {
+            self.replacing = (!self.is_answered()).then_some((self.limit, self.time_used));
             self.limit = None;
             self.time_used = Duration::ZERO;
         }
@@ -329,6 +339,9 @@ impl ConversationState {
             Some(Message::Assistant { tool_calls, .. }) if !tool_calls.is_empty()
         )
         .then(agent::RoundProgress::default);
+        if matches!(messages.first(), Some(Message::User { .. })) {
+            self.replacing = None;
+        }
         for message in messages {
             self.history.push(message);
         }
@@ -352,7 +365,8 @@ impl ConversationState {
 
     /// The limit the prompt reached, while it still owes its wrap-up answer.
     pub(super) fn wrap_up(&self) -> Option<agent::PromptLimit> {
-        self.limit.filter(|_| !self.is_answered())
+        let limit = self.replacing.map_or(self.limit, |(limit, _)| limit);
+        limit.filter(|_| !self.is_answered())
     }
 
     /// How long the prompt has run, over every process that ran it.
@@ -361,9 +375,12 @@ impl ConversationState {
         self.time_used.saturating_add(running.unwrap_or_default())
     }
 
-    /// [`time_used`](Self::time_used) in the stored form.
+    /// How long the unfinished prompt has run, in the stored form.
     pub(super) fn time_used_ms(&self) -> Option<u64> {
-        (!self.is_answered()).then(|| millis(self.time_used()))
+        let time_used = self
+            .replacing
+            .map_or_else(|| self.time_used(), |(_, time_used)| time_used);
+        (!self.is_answered()).then(|| millis(time_used))
     }
 
     pub(super) fn replace_history(&mut self, history: History) {

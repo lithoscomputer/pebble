@@ -597,6 +597,80 @@ async fn a_closed_session_keeps_what_its_prompt_used() {
     }
 }
 
+/// New input ends a limited prompt only once it is part of the conversation.
+#[tokio::test(start_paused = true)]
+async fn input_that_is_not_committed_leaves_the_limit_in_place() {
+    let (session_id, whole) = log_of_a_missed_wrap_up().await;
+    let limit = Some(PromptLimit::ToolRounds { max: 1 });
+
+    // Refused input.
+    let record =
+        SessionRecord::from_log(&session_id, whole.clone()).expect("the log opened the session");
+    let (client, provider) =
+        scripted_client(vec![ScriptedCall::response(text_response("wrapped up"))]);
+    let mut agent = resume(client, record)
+        .build()
+        .await
+        .expect("the record resumes");
+    for _ in 0..2 {
+        let refused = agent.prompt(Vec::<ContentPart>::new()).await;
+        assert!(matches!(
+            refused.result,
+            Err(Error::Agent(AgentError::EmptyInput))
+        ));
+        assert_eq!(refused.limit, None);
+        let record = agent.to_record();
+        assert_eq!((record.wrap_up, record.time_used_ms), (limit, Some(60_000)));
+    }
+    let report = agent.continue_prompt().await;
+    assert_eq!(report.limit, limit);
+    assert_eq!(
+        provider.requests()[0].tool_choice(),
+        Some(&ToolChoice::None)
+    );
+    shut_down(agent).await;
+
+    // A process that stops anywhere around the commit of the input. The round
+    // it starts from is open, so that is closed first.
+    let asked = whole
+        .iter()
+        .rposition(|entry| {
+            matches!(&entry.commit, SessionCommit::Messages { messages }
+                if matches!(messages.as_slice(), [StoredMessage::Assistant { .. }]))
+        })
+        .expect("the model asked for a tool");
+    let record = SessionRecord::from_log(&session_id, whole[..=asked].to_vec())
+        .expect("the log opened the session");
+    assert!(record.round_progress.is_some());
+    let second = Timeline::default();
+    let (client, _) = scripted_client(vec![ScriptedCall::response(text_response("ok"))]);
+    let mut agent = resume(client, record)
+        .session_log(Arc::new(second.clone()))
+        .build()
+        .await
+        .expect("the record resumes");
+    let report = agent.prompt("go on").await;
+    assert_eq!(report.limit, None);
+    shut_down(agent).await;
+    let held = entries(&second.all());
+    let mut closed_round = false;
+    for stop in 1..=held.len() {
+        let record = SessionRecord::from_log(&session_id, held[..stop].to_vec())
+            .expect("the successor opened the session again");
+        let replaced = record.messages.iter().any(|message| {
+            matches!(message, StoredMessage::User { content, .. }
+                if content.text_content() == "go on")
+        });
+        closed_round |= !replaced && record.round_progress.is_none();
+        assert_eq!(
+            record.wrap_up,
+            limit.filter(|_| !replaced),
+            "stopped at {stop}"
+        );
+    }
+    assert!(closed_round, "a stop between the round and the input");
+}
+
 /// The record's messages at the precision they are stored with.
 fn stored(record: &SessionRecord) -> Vec<StoredMessage> {
     let json = serde_json::to_string(&record.messages).expect("the messages serialize");

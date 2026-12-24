@@ -1810,15 +1810,16 @@ impl Agent {
         tools: &ToolCatalog,
         cancel: &CancellationToken,
     ) -> Vec<ExecutedCall> {
-        let exclusive = calls.iter().position(|call| {
+        // A call that has its result still decides whether the rest may run.
+        let exclusive = round.iter().find(|call| {
             tools
                 .find_by_name(&call.name)
                 .is_some_and(|tool| tool.scheduling() == ToolScheduling::ExclusiveRound)
         });
         if let Some(exclusive) = exclusive {
             let mut results = Vec::with_capacity(calls.len());
-            for (index, call) in calls.iter().enumerate() {
-                if index == exclusive {
+            for call in calls {
+                if call.id == exclusive.id {
                     results.push(self.execute_tool(turn, call, tools, cancel).await);
                 } else {
                     results.push(
