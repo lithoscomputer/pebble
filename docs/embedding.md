@@ -526,7 +526,8 @@ allowed call runs. If the sink refuses either one, the prompt ends and the tool
 does not run. Show open approvals from these events: a request with no outcome
 for the same session and call is still waiting, or was open when the process
 stopped. With a `SessionLog`, a process that continues the prompt asks again, so
-a new request for the call replaces the open one.
+a new request for the call replaces the open one. Build that process with the same
+`PermissionMiddleware`: without it, nothing asks, and the call runs.
 
 A `ToolApprovalService` receives the call's cancellation token as
 `request.cancellation()` and should return soon after it fires. Whatever it

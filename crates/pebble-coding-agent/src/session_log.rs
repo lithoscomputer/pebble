@@ -116,7 +116,8 @@ pub enum SessionCommit {
     },
     /// A tool call that started waits for approval, so its tool has not run.
     ///
-    /// Another [`ToolStarted`](Self::ToolStarted) follows when it is approved.
+    /// Another [`ToolStarted`](Self::ToolStarted) follows when it is approved
+    /// or denied.
     ToolApprovalRequested {
         /// The call's identifier.
         tool_call_id: String,

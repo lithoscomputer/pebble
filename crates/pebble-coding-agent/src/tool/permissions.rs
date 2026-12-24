@@ -80,8 +80,9 @@ pub(crate) trait ApprovalProgress: Send + Sync {
     /// The call named `call_id` is about to wait for approval.
     fn requested(&self, call_id: &str);
 
-    /// The call named `call_id` was approved and is about to go on.
-    fn allowed(&self, call_id: &str);
+    /// The approval of the call named `call_id` was decided, so it must not be
+    /// asked for again.
+    fn decided(&self, call_id: &str);
 }
 
 /// Where one call's approvals are recorded.
@@ -125,10 +126,13 @@ impl ApprovalLog {
         request: &ToolCallRequest,
         outcome: &ToolApprovalOutcome,
     ) -> StdResult<(), ToolSystemError> {
-        if *outcome == ToolApprovalOutcome::Allowed
-            && let Some(progress) = &self.progress
+        if let Some(progress) = &self.progress
+            && matches!(
+                outcome,
+                ToolApprovalOutcome::Allowed | ToolApprovalOutcome::Denied { .. }
+            )
         {
-            progress.allowed(&request.call().id);
+            progress.decided(&request.call().id);
         }
         let mut outcome = outcome.clone();
         match &mut outcome {

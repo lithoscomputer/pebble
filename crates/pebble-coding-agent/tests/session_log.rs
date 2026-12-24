@@ -50,6 +50,8 @@ enum Happened {
     StartPublished(String),
     /// The event sink took the named call's completion.
     EndPublished(String),
+    /// The event sink took the outcome of an approval.
+    DecisionPublished,
 }
 
 /// A log, an event sink and the tool effects around them, on one timeline.
@@ -106,6 +108,9 @@ impl EventSink for Timeline {
             }
             CodingEvent::ToolCallCompleted { tool_call_id, .. } => {
                 self.push(Happened::EndPublished(tool_call_id.clone()));
+            }
+            CodingEvent::ToolApprovalResolved { .. } => {
+                self.push(Happened::DecisionPublished);
             }
             _ => {}
         }
@@ -184,9 +189,12 @@ async fn shut_down(mut agent: CodingAgent) {
         .expect("the agent shuts down");
 }
 
-/// Approves every call and counts how often it was asked.
-#[derive(Clone, Default)]
-struct Approver(Arc<AtomicUsize>);
+/// Decides every call the same way and counts how often it was asked.
+#[derive(Clone)]
+struct Approver {
+    decision: ApprovalDecision,
+    asked:    Arc<AtomicUsize>,
+}
 
 #[async_trait]
 impl ToolApprovalService for Approver {
@@ -194,14 +202,21 @@ impl ToolApprovalService for Approver {
         &self,
         _request: &ToolCallRequest,
     ) -> Result<ApprovalDecision, ToolSystemError> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(ApprovalDecision::Allow)
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        Ok(self.decision.clone())
     }
 }
 
 impl Approver {
+    fn new(decision: ApprovalDecision) -> Self {
+        Self {
+            decision,
+            asked: Arc::default(),
+        }
+    }
+
     fn asked(&self) -> usize {
-        self.0.load(Ordering::SeqCst)
+        self.asked.load(Ordering::SeqCst)
     }
 
     /// Requires this approval for every call.
@@ -214,24 +229,31 @@ impl Approver {
 }
 
 /// How often the two processes together published the start and the end of
-/// `call_1`.
-fn published(before: &[Happened], after: &[Happened]) -> (usize, usize) {
-    let count = |matcher: fn(&Happened) -> bool| {
-        before
-            .iter()
-            .chain(after)
-            .filter(|happened| matcher(happened))
-            .count()
-    };
-    (
-        count(|happened| matches!(happened, Happened::StartPublished(id) if id == "call_1")),
-        count(|happened| matches!(happened, Happened::EndPublished(id) if id == "call_1")),
-    )
+/// the named call.
+fn published(before: &[Happened], after: &[Happened], call_id: &str) -> (usize, usize) {
+    let (mut starts, mut ends) = (0, 0);
+    for happened in before.iter().chain(after) {
+        match happened {
+            Happened::StartPublished(id) if id == call_id => starts += 1,
+            Happened::EndPublished(id) if id == call_id => ends += 1,
+            _ => {}
+        }
+    }
+    (starts, ends)
 }
 
-/// Stops a process at every point of a call that needs approval.
+/// Stops a process at every point of a call that needs approval. The person
+/// allows the call whenever the process that takes over asks.
 #[tokio::test]
-async fn a_takeover_asks_again_for_an_approval_that_was_open() {
+async fn a_takeover_asks_again_only_for_an_approval_that_was_open() {
+    for decision in [ApprovalDecision::Allow, ApprovalDecision::Deny {
+        reason: "no".into(),
+    }] {
+        take_over_around_an_approval(decision).await;
+    }
+}
+
+async fn take_over_around_an_approval(decision: ApprovalDecision) {
     let first = Timeline::default();
     let (client, _) = scripted_client(vec![
         ScriptedCall::response(tool_call_response("effect", "call_1", json!({}))),
@@ -240,7 +262,7 @@ async fn a_takeover_asks_again_for_an_approval_that_was_open() {
     let mut agent = CodingAgent::builder(client, environment())
         .model("test/model")
         .tools([first.effect_tool()])
-        .tool_middleware(Approver::default().middleware())
+        .tool_middleware(Approver::new(decision).middleware())
         .session_log(Arc::new(first.clone()))
         .event_sink(Arc::new(first.clone()))
         .build()
@@ -264,9 +286,13 @@ async fn a_takeover_asks_again_for_an_approval_that_was_open() {
             continue;
         };
         let is_open = progress.awaiting_approval == ["call_1"];
+        let was_decided = held
+            .iter()
+            .any(|happened| matches!(happened, Happened::DecisionPublished));
+        assert!(!(is_open && was_decided), "still open at {stop}");
         for new_input in [false, true] {
             let second = Timeline::default();
-            let approver = Approver::default();
+            let approver = Approver::new(ApprovalDecision::Allow);
             let (client, _) =
                 scripted_client(vec![ScriptedCall::response(text_response("taken over"))]);
             let mut successor = resume(client, record.clone())
@@ -287,11 +313,14 @@ async fn a_takeover_asks_again_for_an_approval_that_was_open() {
 
             let total = effects(held, "call_1") + effects(&after, "call_1");
             assert!(total <= 1, "repeated when stopped at {stop}");
-            let (starts, ends) = published(held, &after);
+            let (starts, ends) = published(held, &after, "call_1");
             assert!(
                 starts <= 1 && starts <= ends,
                 "stopped at {stop}, new input: {new_input}: {starts} starts, {ends} ends"
             );
+            if was_decided {
+                assert_eq!((approver.asked(), effects(&after, "call_1")), (0, 0));
+            }
             if is_open {
                 let runs = usize::from(!new_input);
                 assert_eq!((approver.asked(), total), (runs, runs));
@@ -375,15 +404,9 @@ async fn a_takeover_at_any_point_finishes_the_prompt_and_repeats_no_effect() {
         for call_id in ["call_1", "call_2"] {
             let total = effects(held, call_id) + effects(&second.all(), call_id);
             assert!(total <= 1, "{call_id} repeated when stopped at {stop}");
-            let published: Vec<_> = held.iter().cloned().chain(second.all()).collect();
-            let start = published
-                .iter()
-                .any(|happened| matches!(happened, Happened::StartPublished(id) if id == call_id));
-            let end = published
-                .iter()
-                .any(|happened| matches!(happened, Happened::EndPublished(id) if id == call_id));
+            let (starts, ends) = published(held, &second.all(), call_id);
             assert!(
-                end || !start,
+                ends > 0 || starts == 0,
                 "{call_id} is still running to a view when stopped at {stop}"
             );
             if !was_asked {

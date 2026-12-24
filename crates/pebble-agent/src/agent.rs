@@ -1834,22 +1834,17 @@ impl Agent {
             // The other calls get their answers first. If the process stops
             // while the exclusive call runs, none is left for a successor to
             // run.
-            let mut peers = calls
+            let mut results: Vec<_> = calls
                 .iter()
                 .filter(|call| call.id != exclusive.id)
                 .map(|call| {
                     self.answer_without_running(call, cancel)
                         .unwrap_or_else(|| self.refuse_exclusive_peer(call))
                 })
-                .collect::<Vec<_>>()
-                .into_iter();
-            let mut results = Vec::with_capacity(calls.len());
-            for call in calls {
-                if call.id == exclusive.id {
-                    results.push(self.execute_tool(turn, call, tools, cancel).await);
-                } else {
-                    results.extend(peers.next());
-                }
+                .collect();
+            if let Some(index) = calls.iter().position(|call| call.id == exclusive.id) {
+                let call = &calls[index];
+                results.insert(index, self.execute_tool(turn, call, tools, cancel).await);
             }
             return results;
         }

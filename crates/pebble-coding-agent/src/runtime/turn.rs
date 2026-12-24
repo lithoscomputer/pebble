@@ -1033,7 +1033,7 @@ impl ApprovalProgress for Mutex<ConversationState> {
             .await_approval(call_id);
     }
 
-    fn allowed(&self, call_id: &str) {
+    fn decided(&self, call_id: &str) {
         self.lock()
             .unwrap_or_else(PoisonError::into_inner)
             .start_call(call_id);

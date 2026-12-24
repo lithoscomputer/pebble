@@ -888,9 +888,7 @@ impl ConversationProjection for StoredProgress {
     }
 
     fn tool_call_started(&self, call: &ToolCall) {
-        let mut progress = self.0.lock().expect("healthy lock");
-        progress.pending.retain(|id| *id != call.id);
-        progress.started.push(call.id.clone());
+        self.0.lock().expect("healthy lock").start(&call.id);
     }
 
     fn tool_call_pending(&self, call: &ToolCall) {

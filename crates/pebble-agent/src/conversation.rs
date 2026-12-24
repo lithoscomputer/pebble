@@ -30,7 +30,7 @@ pub struct RoundProgress {
     /// Continuing the round runs such a call from the beginning, which asks
     /// for the approval again. A call moves here from
     /// [`started`](Self::started) when its approval is requested, and back
-    /// when it is approved.
+    /// when it is approved or denied.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub awaiting_approval: Vec<String>,
     /// The results of the calls that completed.
