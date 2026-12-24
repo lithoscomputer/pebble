@@ -39,7 +39,7 @@ use crate::session_log::{PromptUse, SessionCommit};
 use crate::skills::{ExpandedInput, SkillExpansion, expand_skill};
 use crate::subagent::SubagentSupervisor;
 use crate::task_reminder::maybe_task_reminder;
-use crate::tool::{CodingToolService, NativeTool, canonical_tool_name};
+use crate::tool::{ApprovalProgress, CodingToolService, NativeTool, canonical_tool_name};
 use crate::types::{
     CodingAgentState, CodingEvent, ContextWindowSnapshot, ContextWindowStaleness, InputContent,
     InputSource, LlmOutputKind, LlmRetryPhase, Message, SkillActivationSource, Usage,
@@ -398,12 +398,12 @@ impl ConversationState {
         self.dirty_from = Some(0);
     }
 
-    fn start_call(&mut self, call: &ToolCall) {
+    fn start_call(&mut self, call_id: &str) {
         if let Some(progress) = &mut self.round_progress {
-            progress.started.push(call.id.clone());
+            progress.start(call_id);
         }
         self.log(|| SessionCommit::ToolStarted {
-            tool_call_id: call.id.clone(),
+            tool_call_id: call_id.to_owned(),
         });
     }
 
@@ -419,6 +419,15 @@ impl ConversationState {
     fn log(&self, commit: impl FnOnce() -> SessionCommit) {
         self.emitter
             .commit(&self.session_id, self.unfinished(), commit);
+    }
+
+    fn await_approval(&mut self, call_id: &str) {
+        if let Some(progress) = &mut self.round_progress {
+            progress.await_approval(call_id);
+        }
+        self.log(|| SessionCommit::ToolApprovalRequested {
+            tool_call_id: call_id.to_owned(),
+        });
     }
 
     fn acknowledge_projection(&mut self, messages: &[LlmMessage]) {
@@ -442,7 +451,8 @@ impl CodingAgentBridge {
             runtime.emitter.clone(),
             runtime.session_scope.clone(),
             Arc::clone(&runtime.redactor),
-        );
+        )
+        .with_approval_progress(runtime.conversation.clone());
         if let Some(provider) = runtime.tool_env_provider.as_ref() {
             tools = tools.with_tool_env_provider(Arc::clone(provider));
         }
@@ -852,11 +862,6 @@ impl agent::EventProjection for CodingAgentBridge {
                 });
             }
             agent::AgentEvent::ToolStarted { call } => {
-                self.state_machine.transition(CodingAgentState::Executing);
-                self.state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .begin_tools();
                 self.tools.emit_started(call);
             }
             agent::AgentEvent::ToolCompleted {
@@ -1022,6 +1027,20 @@ impl agent::AgentLifecycle for CodingAgentBridge {
     }
 }
 
+impl ApprovalProgress for Mutex<ConversationState> {
+    fn requested(&self, call_id: &str) {
+        self.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .await_approval(call_id);
+    }
+
+    fn decided(&self, call_id: &str) {
+        self.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .start_call(call_id);
+    }
+}
+
 impl agent::ConversationProjection for CodingAgentBridge {
     fn conversation_replaced(&self, messages: &[LlmMessage]) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1041,10 +1060,10 @@ impl agent::ConversationProjection for CodingAgentBridge {
     }
 
     fn tool_call_started(&self, call: &ToolCall) {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .start_call(call);
+        self.state_machine.transition(CodingAgentState::Executing);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.begin_tools();
+        state.start_call(&call.id);
     }
 
     fn tool_call_completed(&self, result: &ToolResult) {

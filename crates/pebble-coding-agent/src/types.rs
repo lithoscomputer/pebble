@@ -1125,7 +1125,10 @@ pub enum CodingEvent {
     /// arguments, and precedes one
     /// [`ToolApprovalResolved`](Self::ToolApprovalResolved) with the same
     /// `tool_call_id`. A call has at most one approval open at a time; one
-    /// that passes several permission layers can have several in turn.
+    /// that passes several permission layers can have several in turn. When a
+    /// process stops while an approval is open, the process that continues the
+    /// prompt asks again: the call then has another request, with no other
+    /// `ToolCallStarted` before it, and the outcome answers the last one.
     ///
     /// An approval stays unresolved in the stream when the process stops, the
     /// prompt is dropped, or the stream itself fails while it is open.

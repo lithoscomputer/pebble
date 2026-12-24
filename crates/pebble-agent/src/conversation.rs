@@ -18,19 +18,49 @@ use serde_json::Value;
 pub struct RoundProgress {
     /// The calls that started, whether or not they have a result.
     #[serde(default)]
-    pub started: Vec<String>,
+    pub started:           Vec<String>,
     /// The calls that were left [pending](crate::ToolOutcome::Pending).
     ///
     /// A call moves here from [`started`](Self::started) when it is left
     /// pending, and back when it starts again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pending: Vec<String>,
+    pub pending:           Vec<String>,
+    /// The calls that wait for approval, so their tools have not run.
+    ///
+    /// Continuing the round runs such a call from the beginning, which asks
+    /// for the approval again. A call moves here from
+    /// [`started`](Self::started) when its approval is requested, and back
+    /// when it is approved or denied.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub awaiting_approval: Vec<String>,
     /// The results of the calls that completed.
     #[serde(default)]
-    pub results: Vec<ToolResult>,
+    pub results:           Vec<ToolResult>,
 }
 
 impl RoundProgress {
+    /// Records that the call named `call_id` is about to run.
+    pub fn start(&mut self, call_id: &str) {
+        self.withdraw(call_id);
+        self.started.push(call_id.to_owned());
+    }
+
+    /// Records that the call named `call_id` waits for approval.
+    pub fn await_approval(&mut self, call_id: &str) {
+        self.withdraw(call_id);
+        self.awaiting_approval.push(call_id.to_owned());
+    }
+
+    fn withdraw(&mut self, call_id: &str) {
+        for calls in [
+            &mut self.started,
+            &mut self.pending,
+            &mut self.awaiting_approval,
+        ] {
+            calls.retain(|call| call != call_id);
+        }
+    }
+
     /// The result of the call named `call_id`, if it completed.
     pub(crate) fn result(&self, call_id: &str) -> Option<&ToolResult> {
         self.results
@@ -48,7 +78,13 @@ impl RoundProgress {
         self.result(call_id).is_none() && self.pending.iter().any(|pending| pending == call_id)
     }
 
-    /// Whether the call named `call_id` has not started and has no result.
+    /// Whether the call named `call_id` waits for approval and has no result.
+    pub(crate) fn is_awaiting_approval(&self, call_id: &str) -> bool {
+        self.result(call_id).is_none() && self.awaiting_approval.iter().any(|call| call == call_id)
+    }
+
+    /// Whether the tool of the call named `call_id` has not run, and the call
+    /// has no result.
     pub(crate) fn is_unstarted(&self, call_id: &str) -> bool {
         self.result(call_id).is_none() && !self.has_started(call_id) && !self.is_pending(call_id)
     }

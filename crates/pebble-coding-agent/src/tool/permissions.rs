@@ -74,21 +74,44 @@ pub trait ToolApprovalService: Send + Sync {
     ) -> StdResult<ApprovalDecision, ToolSystemError>;
 }
 
+/// Learns which calls of a round wait for approval, so that another process
+/// can ask again when this one stops.
+pub(crate) trait ApprovalProgress: Send + Sync {
+    /// The call named `call_id` is about to wait for approval.
+    fn requested(&self, call_id: &str);
+
+    /// The approval of the call named `call_id` was decided, so it must not be
+    /// asked for again.
+    fn decided(&self, call_id: &str);
+}
+
 /// Where one call's approvals are recorded.
 ///
 /// The coding tool service attaches it to every call it passes inward.
 pub(crate) struct ApprovalLog {
     emitter:  SessionBoundEmitter,
     redactor: Arc<dyn Redactor>,
+    progress: Option<Arc<dyn ApprovalProgress>>,
 }
 
 impl ApprovalLog {
-    pub(crate) fn new(emitter: SessionBoundEmitter, redactor: Arc<dyn Redactor>) -> Self {
-        Self { emitter, redactor }
+    pub(crate) fn new(
+        emitter: SessionBoundEmitter,
+        redactor: Arc<dyn Redactor>,
+        progress: Option<Arc<dyn ApprovalProgress>>,
+    ) -> Self {
+        Self {
+            emitter,
+            redactor,
+            progress,
+        }
     }
 
     /// Records that `request` is about to be put to the approval service.
     async fn requested(&self, request: &ToolCallRequest) -> StdResult<(), ToolSystemError> {
+        if let Some(progress) = &self.progress {
+            progress.requested(&request.call().id);
+        }
         self.record(CodingEvent::ToolApprovalRequested {
             tool_name:    request.call().name.clone(),
             tool_call_id: request.call().id.clone(),
@@ -103,6 +126,14 @@ impl ApprovalLog {
         request: &ToolCallRequest,
         outcome: &ToolApprovalOutcome,
     ) -> StdResult<(), ToolSystemError> {
+        if let Some(progress) = &self.progress
+            && matches!(
+                outcome,
+                ToolApprovalOutcome::Allowed | ToolApprovalOutcome::Denied { .. }
+            )
+        {
+            progress.decided(&request.call().id);
+        }
         let mut outcome = outcome.clone();
         match &mut outcome {
             ToolApprovalOutcome::Denied { reason: text }
