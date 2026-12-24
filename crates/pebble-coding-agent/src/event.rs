@@ -37,11 +37,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
+use pebble_agent::PromptLimit;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
+use crate::SessionId;
 use crate::error::{Error, Result};
+use crate::session_log::{SessionCommit, SessionLog, SessionLogEntry};
 use crate::types::{CodingAgentEvent, CodingEvent};
 
 /// The broadcast capacity a pipeline uses when the caller names none.
@@ -201,7 +204,12 @@ pub(crate) struct EventOptions {
     /// The durable recorder, when the application configured one.
     pub(crate) sink: Option<Arc<dyn EventSink>>,
 
-    /// The longest one call to [`EventSink::record`] may take.
+    /// The durable log of conversation commits, when the application
+    /// configured one. Written in order with the events.
+    pub(crate) log: Option<Arc<dyn SessionLog>>,
+
+    /// The longest one call to [`EventSink::record`] or
+    /// [`SessionLog::append`] may take.
     pub(crate) sink_timeout: EventSinkTimeout,
 
     /// The last sequence number a previous prompt of this stream published.
@@ -223,6 +231,7 @@ impl fmt::Debug for EventOptions {
             .debug_struct("EventOptions")
             .field("capacity", &self.capacity)
             .field("sink", &self.sink.as_ref().map(|_| "<sink>"))
+            .field("log", &self.log.as_ref().map(|_| "<log>"))
             .field("sink_timeout", &self.sink_timeout)
             .field("resume_after_seq", &self.resume_after_seq)
             .field(
@@ -379,6 +388,8 @@ pub(crate) struct Emitter {
     state:             Arc<EventPipelineState>,
     stream_id:         Option<Arc<str>>,
     parent_session_id: Option<Arc<str>>,
+    /// Whether the pump has a [`SessionLog`] to write commits to.
+    logs_commits:      bool,
 }
 
 /// One item on the queue between the emitters and the pump.
@@ -388,6 +399,7 @@ pub(crate) struct Emitter {
 #[derive(Debug)]
 enum Queued {
     Event(Box<CodingAgentEvent>),
+    Commit(Box<SessionLogEntry>),
     Flush(oneshot::Sender<u64>),
     Close,
 }
@@ -410,7 +422,7 @@ impl Emitter {
     ) {
         let session_id = session_id.into();
         event.trace(&session_id);
-        self.queue(CodingAgentEvent {
+        self.queue(Queued::Event(Box::new(CodingAgentEvent {
             seq: 0,
             stream_id: self.stream_id.as_deref().unwrap_or(&session_id).to_owned(),
             event,
@@ -418,7 +430,42 @@ impl Emitter {
             session_id,
             parent_session_id: self.parent_session_id.as_deref().map(ToOwned::to_owned),
             tool_call_id,
-        });
+        })));
+    }
+
+    /// Whether the pipeline has a [`SessionLog`].
+    pub(crate) const fn logs_commits(&self) -> bool {
+        self.logs_commits
+    }
+
+    /// Queues one conversation commit for the [`SessionLog`], in order with
+    /// the events around it.
+    ///
+    /// `commit` can copy a whole conversation, so it runs only when there is a
+    /// log.
+    pub(crate) fn commit(
+        &self,
+        session_id: &SessionId,
+        time_used_ms: Option<u64>,
+        wrap_up: Option<PromptLimit>,
+        commit: impl FnOnce() -> SessionCommit,
+    ) {
+        if !self.logs_commits {
+            return;
+        }
+        self.queue(Queued::Commit(Box::new(SessionLogEntry {
+            stream_id: self
+                .stream_id
+                .as_deref()
+                .unwrap_or(session_id.as_str())
+                .to_owned(),
+            session_id: session_id.clone(),
+            event_seq: 0,
+            timestamp: SystemTime::now(),
+            time_used_ms,
+            wrap_up,
+            commit: commit(),
+        })));
     }
 
     /// Binds this pipeline to its root session.
@@ -551,7 +598,8 @@ impl Emitter {
         }
     }
 
-    /// Queues an event, dropping it when the pump has already stopped.
+    /// Queues an event or a commit, dropping it when the pump has already
+    /// stopped.
     ///
     /// A session that has shut down still holds emitter clones — a tool task
     /// unwinding, say — and emitting from one must not panic.
@@ -559,11 +607,11 @@ impl Emitter {
     /// The pump assigns a sequence number only after it takes the event from
     /// this queue. A record therefore never claims an event the sink has not
     /// accepted.
-    fn queue(&self, event: CodingAgentEvent) {
+    fn queue(&self, queued: Queued) {
         if self.state.closing.load(Ordering::Acquire) {
             return;
         }
-        match self.outbox.try_send(Queued::Event(Box::new(event))) {
+        match self.outbox.try_send(queued) {
             Err(mpsc::error::TrySendError::Full(_)) => {
                 self.state.fail(EventPipelineError::QueueFull {
                     capacity: self.outbox.max_capacity(),
@@ -606,6 +654,7 @@ pub(crate) struct EventPump {
     sequence:     Arc<EventSequence>,
     state:        Arc<EventPipelineState>,
     sink:         Option<Arc<dyn EventSink>>,
+    log:          Option<Arc<dyn SessionLog>>,
     sink_timeout: EventSinkTimeout,
     next_seq:     u64,
 }
@@ -619,6 +668,7 @@ impl fmt::Debug for EventPump {
             .field("sequence", &self.sequence)
             .field("state", &self.state)
             .field("sink", &self.sink.as_ref().map(|_| "<sink>"))
+            .field("log", &self.log.as_ref().map(|_| "<log>"))
             .field("sink_timeout", &self.sink_timeout)
             .field("next_seq", &self.next_seq)
             .finish()
@@ -635,6 +685,7 @@ impl EventPump {
         let EventOptions {
             capacity,
             sink,
+            log,
             sink_timeout,
             resume_after_seq,
             published,
@@ -650,6 +701,7 @@ impl EventPump {
             state: Arc::clone(&state),
             stream_id: None,
             parent_session_id: None,
+            logs_commits: log.is_some(),
         };
         let pump = Self {
             inbox,
@@ -657,6 +709,7 @@ impl EventPump {
             sequence,
             state,
             sink,
+            log,
             sink_timeout,
             next_seq: resume_after_seq,
         };
@@ -681,6 +734,7 @@ impl EventPump {
             };
             match message {
                 Some(Queued::Event(event)) => self.publish(*event).await?,
+                Some(Queued::Commit(entry)) => self.append(*entry).await?,
                 Some(Queued::Flush(reply)) => {
                     let _ = reply.send(self.sequence.committed());
                 }
@@ -690,23 +744,38 @@ impl EventPump {
         Ok(())
     }
 
+    /// Waits for one durable write, and stops the pipeline when it fails.
+    async fn write(
+        &self,
+        target: &str,
+        write: impl Future<Output = StdResult<(), EventSinkError>>,
+    ) -> Result<()> {
+        let error = match timeout(self.sink_timeout.get(), write).await {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(error)) => error,
+            Err(_) => EventSinkError::new(format!(
+                "{target} timed out after {:?}",
+                self.sink_timeout.get()
+            )),
+        };
+        let failure = EventPipelineError::Sink(error);
+        self.state.fail(failure.clone());
+        Err(failure.into_runtime_error())
+    }
+
+    async fn append(&self, mut entry: SessionLogEntry) -> Result<()> {
+        entry.event_seq = self.sequence.committed();
+        match &self.log {
+            Some(log) => self.write("session log", log.append(&entry)).await,
+            None => Ok(()),
+        }
+    }
+
     async fn publish(&mut self, mut event: CodingAgentEvent) -> Result<()> {
         let seq = self.next_seq.saturating_add(1);
         event.seq = seq;
         if let Some(sink) = self.sink.as_ref() {
-            let recorded = timeout(self.sink_timeout.get(), sink.record(&event)).await;
-            let failure = match recorded {
-                Ok(Ok(())) => None,
-                Ok(Err(error)) => Some(EventPipelineError::Sink(error)),
-                Err(_) => Some(EventPipelineError::Sink(EventSinkError::new(format!(
-                    "event sink timed out after {:?}",
-                    self.sink_timeout.get()
-                )))),
-            };
-            if let Some(failure) = failure {
-                self.state.fail(failure.clone());
-                return Err(failure.into_runtime_error());
-            }
+            self.write("event sink", sink.record(&event)).await?;
         }
         self.next_seq = seq;
         self.sequence.commit(seq);

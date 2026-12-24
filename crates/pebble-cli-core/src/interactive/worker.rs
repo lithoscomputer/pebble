@@ -56,7 +56,7 @@ pub(super) struct Worker {
 
 enum Source {
     New,
-    Record(SessionRecord),
+    Record(Box<SessionRecord>),
     Export(Box<CodingAgentExport>),
 }
 
@@ -77,7 +77,7 @@ impl Worker {
             client,
             metadata,
             store,
-            record.map_or(Source::New, Source::Record),
+            record.map_or(Source::New, |record| Source::Record(Box::new(record))),
             environment,
             services,
         )
@@ -129,7 +129,7 @@ impl Worker {
             Source::Record(record) => CodingAgent::resume(
                 client,
                 environment.clone(),
-                record,
+                *record,
                 ResumeMode::UseModel(metadata.model.clone()),
             ),
             Source::New => CodingAgent::builder(client, environment.clone()).model(&metadata.model),

@@ -18,6 +18,7 @@ use std::time::SystemTime;
 mod tool_call;
 
 use lithos_llm::types::{ContentPart, ToolCall, ToolResult};
+use pebble_agent::{PromptLimit, RoundProgress};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::SessionScope;
@@ -76,6 +77,34 @@ pub struct SessionRecord {
     /// The conversation, oldest turn first.
     #[serde(default, deserialize_with = "null_as_default")]
     pub messages: Vec<StoredMessage>,
+
+    /// How far the tool calls of the last turn got, when the record was
+    /// rebuilt from a [`SessionLog`](crate::state::SessionLog) that stops in
+    /// the middle of their round.
+    ///
+    /// Absent whenever every call has its result, as in any record taken
+    /// between prompts. An application that knows what became of a call whose
+    /// result was lost can say so here before it resumes: add the result, or
+    /// drop the call from [`started`](RoundProgress::started) so that it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round_progress: Option<RoundProgress>,
+
+    /// The limit the last prompt reached, while it still owes its wrap-up
+    /// answer.
+    ///
+    /// Continuing the prompt then asks for that answer only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrap_up: Option<PromptLimit>,
+
+    /// How long the last prompt has run, in milliseconds, while it is
+    /// unfinished.
+    ///
+    /// Continuing the prompt counts this toward its wall-clock timeout. Time
+    /// while no process ran the prompt is not in it. In a record rebuilt from a
+    /// [`SessionLog`](crate::state::SessionLog), neither is the time after the
+    /// last entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_used_ms: Option<u64>,
 }
 
 impl SessionRecord {
@@ -92,6 +121,9 @@ impl SessionRecord {
             updated_at: now,
             last_event_seq: 0,
             messages: Vec::new(),
+            round_progress: None,
+            wrap_up: None,
+            time_used_ms: None,
         }
     }
 

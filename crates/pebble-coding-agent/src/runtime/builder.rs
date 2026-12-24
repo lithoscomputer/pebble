@@ -39,6 +39,7 @@ use crate::profiles::{FileEditToolKind, ProfileDeps};
 use crate::prompt_transform::SystemPromptTransform;
 use crate::redact::{NoRedaction, Redactor};
 use crate::search::seam::SearchProvider;
+use crate::session_log::SessionLog;
 use crate::subagent::{
     ChildDeps, ChildIdentity, ChildObserver, OpenSessions, SubagentOptions, SubagentSupervisor,
 };
@@ -329,6 +330,12 @@ impl CodingRuntimeBuilder {
         self
     }
 
+    /// Logs every conversation commit durably, in order with the events.
+    pub(crate) fn session_log(mut self, log: Arc<dyn SessionLog>) -> Self {
+        self.events.log = Some(log);
+        self
+    }
+
     /// Sets the pending event queue and live subscription capacity.
     pub(crate) fn event_capacity(mut self, capacity: impl Into<EventCapacity>) -> Self {
         self.events.capacity = capacity.into();
@@ -513,13 +520,15 @@ impl CodingRuntimeBuilder {
                 memory_tokens: 0,
                 skills_tokens: 0,
             }),
-            session_scope,
             created_at,
             config: self.options,
             conversation: Arc::new(Mutex::new(ConversationState::new(
                 History::default(),
                 prompt_files,
+                emitter.clone(),
+                session_scope.session_id().clone(),
             ))),
+            session_scope,
             emitter,
             pump,
             state,

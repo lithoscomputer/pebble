@@ -914,6 +914,33 @@ async fn a_wrap_up_that_fails_is_asked_again_on_the_next_route() {
     );
 }
 
+/// The first route takes 40 of its 50 seconds, and so does the next.
+#[tokio::test(start_paused = true)]
+async fn a_new_route_has_the_whole_time_budget() {
+    let (client, _provider) = client_from(
+        ScriptedProvider::new(vec![
+            credentials_rejected(),
+            ScriptedCall::response(text_response("in time")),
+        ])
+        .delayed(Duration::from_secs(40)),
+    );
+    let mut agent = CodingAgent::builder(client, Arc::new(MockEnvironment::linux()))
+        .model(PRIMARY)
+        .options(CodingAgentOptions::default().with_wall_clock_timeout(Duration::from_secs(50)))
+        .fallback_routes([FallbackRoute::new(FALLBACK)])
+        .build()
+        .await
+        .expect("the coding agent builds");
+
+    let report = agent.prompt("work").await;
+
+    assert_eq!(report.limit, None);
+    assert_eq!(
+        report.result.expect("the route answers").text.as_deref(),
+        Some("in time")
+    );
+}
+
 /// The clock is paused, so the time the prompt takes is the time its limits
 /// allow: the budget and one grace period, however many routes it is asked on.
 #[tokio::test(start_paused = true)]

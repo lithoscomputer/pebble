@@ -49,6 +49,7 @@ mod runtime;
 #[cfg(feature = "sandbox-driver")]
 pub mod sandbox_driver;
 pub mod search;
+mod session_log;
 mod skills;
 pub mod state;
 pub mod steering;

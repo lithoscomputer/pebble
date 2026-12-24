@@ -16,9 +16,9 @@ use lithos_llm::types::{
 };
 use pebble_agent::{
     Agent, AgentBuilder, AgentConfig, AgentControlHandle, AgentError, AgentEvent, AgentState,
-    ConversationProjection, ModelService, PromptLimit, Tool, ToolAnswer, ToolCallNext,
-    ToolCallRequest, ToolCatalog, ToolDiscoveryNext, ToolErrorKind, ToolMiddleware, ToolOutcome,
-    ToolOutputMetadata, ToolScheduling, ToolSystemError, TurnContext,
+    ConversationProjection, ModelService, PromptLimit, RoundProgress, Tool, ToolAnswer,
+    ToolCallNext, ToolCallRequest, ToolCatalog, ToolDiscoveryNext, ToolErrorKind, ToolMiddleware,
+    ToolOutcome, ToolOutputMetadata, ToolScheduling, ToolSystemError, TurnContext,
 };
 use serde_json::json;
 use tokio::sync::broadcast;
@@ -870,4 +870,278 @@ async fn a_limit_reached_as_the_prompt_returns_still_stands_on_resume() {
     // The limit belonged to that prompt.
     let next = agent.prompt("next").await.expect("the prompt completes");
     assert_eq!(next.limit(), None);
+}
+
+/// Keeps the progress of the last round as an application stores it.
+#[derive(Clone, Default)]
+struct StoredProgress(Arc<Mutex<RoundProgress>>);
+
+impl StoredProgress {
+    fn get(&self) -> RoundProgress {
+        self.0.lock().expect("healthy lock").clone()
+    }
+}
+
+impl ConversationProjection for StoredProgress {
+    fn assistant_message_committed(&self, _: &Response) {
+        *self.0.lock().expect("healthy lock") = RoundProgress::default();
+    }
+
+    fn tool_call_started(&self, call: &ToolCall) {
+        let mut progress = self.0.lock().expect("healthy lock");
+        progress.pending.retain(|id| *id != call.id);
+        progress.started.push(call.id.clone());
+    }
+
+    fn tool_call_pending(&self, call: &ToolCall) {
+        let mut progress = self.0.lock().expect("healthy lock");
+        progress.started.retain(|id| *id != call.id);
+        progress.pending.push(call.id.clone());
+    }
+
+    fn tool_call_completed(&self, result: &ToolResult) {
+        self.0
+            .lock()
+            .expect("healthy lock")
+            .results
+            .push(result.clone());
+    }
+}
+
+/// Polls `prompt` until it waits on a tool that never ends, then drops it, as
+/// a process that dies does.
+async fn dies_during<T>(prompt: impl Future<Output = T>) {
+    assert!(
+        timeout(Duration::from_millis(50), prompt).await.is_err(),
+        "the prompt waits for the stuck tool"
+    );
+}
+
+/// The messages and the stored progress of a process that died while the third
+/// of four calls ran. The first had completed, the second was pending, and the
+/// fourth had not started.
+async fn a_round_cut_short(fixture: &Fixture) -> (Vec<Message>, RoundProgress) {
+    let stored = StoredProgress::default();
+    let mut agent = fixture
+        .builder([asks_for(&["local", "device", "stuck", "local"])])
+        .tools([stuck()])
+        .conversation_projection(Arc::new(stored.clone()))
+        .build()
+        .expect("the agent builds");
+    dies_during(agent.prompt("work")).await;
+    (agent.messages().to_vec(), stored.get())
+}
+
+/// A tool that never ends and makes its round run in order.
+fn stuck() -> Tool {
+    Tool::function("stuck", "stuck", json!({}), |_context, _arguments| {
+        pending()
+    })
+    .expect("the tool is valid")
+    .with_scheduling(ToolScheduling::Sequential)
+}
+
+/// Each result as `(call id, what became of the call)`.
+fn fates(messages: &[Message]) -> Vec<(String, &'static str)> {
+    results(messages)
+        .into_iter()
+        .map(|(id, text, _)| {
+            let fate = match text.as_str() {
+                "local ran" => "ran",
+                "photo" => "answered",
+                "Cancelled" => "cancelled",
+                text if text.contains("its result was lost") => "lost",
+                text => panic!("unexpected result {text}"),
+            };
+            (id, fate)
+        })
+        .collect()
+}
+
+fn fate(id: &str, fate: &'static str) -> (String, &'static str) {
+    (id.to_owned(), fate)
+}
+
+#[tokio::test]
+async fn a_restart_recovers_the_round_and_keeps_its_pending_call_open() {
+    let fixture = Fixture::new();
+    let (messages, progress) = a_round_cut_short(&fixture).await;
+    let stored = StoredProgress(Arc::new(Mutex::new(progress.clone())));
+    let mut second = fixture
+        .builder([])
+        .tools([stuck()])
+        .messages(messages)
+        .round_progress(progress)
+        .conversation_projection(Arc::new(stored.clone()))
+        .build()
+        .expect("the agent builds");
+    assert_eq!(ids(&second.pending_calls()), ["call_1"]);
+    let refused = second.prompt("more").await;
+    assert!(
+        matches!(
+            &refused,
+            Err(AgentError::ToolCallsPending { tool_call_ids }) if *tool_call_ids == ["call_1"]
+        ),
+        "{refused:?}"
+    );
+
+    let outcome = second.continue_prompt().await.expect("the round recovers");
+
+    assert_eq!(ids(outcome.pending_calls()), ["call_1"]);
+    assert_eq!(
+        (outcome.tool_call_count(), outcome.tool_round_count()),
+        (1, 1)
+    );
+    let recovered = [
+        fate("call_0", "ran"),
+        fate("call_2", "lost"),
+        fate("call_3", "ran"),
+    ];
+    assert_eq!(fates(second.messages()), recovered);
+    assert_eq!(fixture.local.load(Ordering::SeqCst), 2, "none ran twice");
+    assert_eq!(fixture.request_count(), 1, "the model is not asked");
+
+    // A third process finds the round partly answered.
+    let mut third = fixture
+        .builder([answer("done")])
+        .messages(second.messages().to_vec())
+        .round_progress(stored.get())
+        .build()
+        .expect("the agent builds");
+    let outcome = third.continue_prompt().await.expect("nothing to recover");
+    assert_eq!(ids(outcome.pending_calls()), ["call_1"]);
+    assert_eq!(fates(third.messages()), recovered);
+
+    let outcome = third
+        .resume_prompt([supplied("call_1", "photo")])
+        .await
+        .expect("the prompt resumes");
+
+    assert_eq!(outcome.text(), "done");
+    assert_eq!(fates(third.messages())[3], fate("call_1", "answered"));
+    assert_eq!(fixture.device.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn an_answer_can_come_before_the_round_is_recovered() {
+    let fixture = Fixture::new();
+    let (messages, progress) = a_round_cut_short(&fixture).await;
+    let restarted = |script: Vec<Response>| {
+        fixture
+            .builder(script)
+            .tools([stuck()])
+            .messages(messages.clone())
+            .round_progress(progress.clone())
+            .build()
+            .expect("the agent builds")
+    };
+
+    let mut agent = restarted(vec![answer("done")]);
+    let early = agent.resume_prompt([supplied("call_2", "photo")]).await;
+    assert!(matches!(early, Err(AgentError::ToolCallNotPending { .. })));
+    let outcome = agent
+        .resume_prompt([supplied("call_1", "photo")])
+        .await
+        .expect("the prompt resumes");
+    assert_eq!(outcome.text(), "done");
+    assert_eq!(fates(agent.messages()), [
+        fate("call_0", "ran"),
+        fate("call_2", "lost"),
+        fate("call_3", "ran"),
+        fate("call_1", "answered"),
+    ]);
+
+    // A cancelled one runs nothing more, and keeps what is known.
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let mut agent = restarted(Vec::new());
+    let aborted = agent
+        .resume_prompt_with_cancellation([supplied("call_1", "photo")], &cancel)
+        .await;
+    assert!(matches!(aborted, Err(AgentError::Aborted)), "{aborted:?}");
+    assert_eq!(fates(agent.messages()), [
+        fate("call_0", "ran"),
+        fate("call_2", "lost"),
+        fate("call_3", "cancelled"),
+        fate("call_1", "answered"),
+    ]);
+}
+
+/// A call that was pending and then allowed to run is lost like any other when
+/// the process dies while it runs.
+#[tokio::test]
+async fn a_pending_call_that_started_again_can_be_lost() {
+    let fixture = Fixture::new();
+    let stored = StoredProgress::default();
+    let device = Tool::function("device", "device", json!({}), |_context, _arguments| {
+        pending()
+    })
+    .expect("the tool is valid");
+    let model = ScriptedModel {
+        responses: Mutex::new([asks_for(&["device"])].into()),
+        requests:  Arc::clone(&fixture.requests),
+    };
+    let mut agent = Agent::builder(model, "test/model")
+        .tools([device])
+        .tool_middleware(Arc::new(Gate {
+            open: Arc::clone(&fixture.open),
+        }))
+        .conversation_projection(Arc::new(stored.clone()))
+        .build()
+        .expect("the agent builds");
+    agent.prompt("work").await.expect("the prompt returns");
+    fixture.open.store(true, Ordering::SeqCst);
+    dies_during(agent.resume_prompt([ToolAnswer::run("call_0")])).await;
+
+    let mut successor = fixture
+        .builder([answer("done")])
+        .messages(agent.messages().to_vec())
+        .round_progress(stored.get())
+        .build()
+        .expect("the agent builds");
+    assert!(successor.pending_calls().is_empty());
+    let outcome = successor
+        .continue_prompt()
+        .await
+        .expect("the prompt continues");
+
+    assert_eq!(outcome.text(), "done");
+    assert_eq!(fates(successor.messages()), [fate("call_0", "lost")]);
+}
+
+#[tokio::test]
+async fn an_answered_exclusive_call_still_keeps_its_peers_from_running() {
+    let fixture = Fixture::new();
+    let ask = counting("ask", &Arc::default()).with_scheduling(ToolScheduling::ExclusiveRound);
+    let calls = ["ask", "local"]
+        .map(|name| ContentPart::ToolCall(ToolCall::function(name, name, json!({}))));
+    let answered = ToolResult {
+        tool_call_id: "ask".to_owned(),
+        name:         Some("ask".to_owned()),
+        content:      vec![ContentPart::Text {
+            text: "yes".to_owned(),
+        }],
+        is_error:     false,
+    };
+    let mut agent = fixture
+        .builder([answer("done")])
+        .tools([ask])
+        .messages([
+            Message::text(Role::User, "work"),
+            Message::new(Role::Assistant, calls),
+            Message::new(Role::Tool, [ContentPart::ToolResult(answered)]),
+        ])
+        .round_progress(RoundProgress::default())
+        .build()
+        .expect("the agent builds");
+
+    let outcome = agent.continue_prompt().await.expect("the prompt continues");
+
+    assert_eq!(outcome.text(), "done");
+    assert_eq!(fixture.local.load(Ordering::SeqCst), 0);
+    let results = results(agent.messages());
+    assert!(
+        matches!(&results[1], (id, _, true) if id == "local"),
+        "{results:?}"
+    );
 }

@@ -53,7 +53,7 @@ pub enum AgentError {
     #[error("the user message must contain at least one content part")]
     EmptyInput,
     /// The conversation has no unfinished prompt to continue: it is empty, or
-    /// its last message is the model's own.
+    /// its last message is the model's own and names no open tool round.
     #[error("the conversation ends with the model's answer, so there is no prompt to continue")]
     NothingToContinue,
     /// The last tool round has calls with no result, so the model cannot be
