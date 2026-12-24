@@ -1817,15 +1817,24 @@ impl Agent {
                 .is_some_and(|tool| tool.scheduling() == ToolScheduling::ExclusiveRound)
         });
         if let Some(exclusive) = exclusive {
+            // The other calls get their answers first. If the process stops
+            // while the exclusive call runs, none is left for a successor to
+            // run.
+            let mut peers = calls
+                .iter()
+                .filter(|call| call.id != exclusive.id)
+                .map(|call| {
+                    self.answer_without_running(call, cancel)
+                        .unwrap_or_else(|| self.refuse_exclusive_peer(call))
+                })
+                .collect::<Vec<_>>()
+                .into_iter();
             let mut results = Vec::with_capacity(calls.len());
             for call in calls {
                 if call.id == exclusive.id {
                     results.push(self.execute_tool(turn, call, tools, cancel).await);
                 } else {
-                    results.push(
-                        self.answer_without_running(call, cancel)
-                            .unwrap_or_else(|| self.refuse_exclusive_peer(call)),
-                    );
+                    results.extend(peers.next());
                 }
             }
             return results;
@@ -3538,11 +3547,32 @@ mod tests {
         .build()
         .expect("the agent builds");
 
+        let mut events = agent.subscribe();
+
         agent.prompt("work").await.expect("the prompt succeeds");
 
         assert_eq!(
             *executions.lock().expect("the execution lock is healthy"),
             ["question"]
+        );
+        let order: Vec<_> = drained(&mut events)
+            .into_iter()
+            .filter_map(|event| match event {
+                AgentEvent::ToolStarted { call } => Some(("start", call.id)),
+                AgentEvent::ToolCompleted { result, .. } => Some(("end", result.tool_call_id)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            order,
+            [
+                ("start", "call_2"),
+                ("end", "call_2"),
+                ("start", "call_1"),
+                ("end", "call_1")
+            ]
+            .map(|(step, id)| (step, id.to_owned())),
+            "the peer is answered before the question runs"
         );
         let ContentPart::ToolResult(result) = &agent.messages()[2].content()[1] else {
             panic!("the peer call has a result");
