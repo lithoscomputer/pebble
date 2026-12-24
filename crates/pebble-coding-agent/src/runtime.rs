@@ -25,7 +25,7 @@ use lithos_llm::types::{Error as LlmError, ErrorKind as LlmErrorKind, ReasoningE
 use pebble_agent::{Agent, AgentControlHandle, PromptLimit, ToolMiddleware};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, sleep, sleep_until};
+use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
@@ -459,13 +459,18 @@ impl CodingRuntime {
 
     /// Opens this session in the log with the record it starts from.
     fn log_opened(&self) {
-        let time_used_ms = self.conversation().time_used_ms();
-        self.emitter
-            .commit(self.session_scope.session_id(), time_used_ms, || {
-                SessionCommit::Opened {
-                    record: Box::new(self.to_record()),
-                }
-            });
+        let (time_used_ms, wrap_up) = {
+            let conversation = self.conversation();
+            (conversation.time_used_ms(), conversation.wrap_up())
+        };
+        self.emitter.commit(
+            self.session_scope.session_id(),
+            time_used_ms,
+            wrap_up,
+            || SessionCommit::Opened {
+                record: Box::new(self.to_record()),
+            },
+        );
     }
 
     /// Loads what the session was told, and captures where it is working.
@@ -1175,11 +1180,8 @@ impl CodingRuntime {
         start: PromptStart,
         cancel: Option<&CancellationToken>,
     ) -> Result<Option<String>> {
-        let (limit, time_used) = {
-            let mut conversation = self.conversation();
-            conversation.begin_prompt(matches!(start, PromptStart::Continue));
-            (conversation.limit, conversation.time_used())
-        };
+        self.conversation()
+            .begin_prompt(matches!(start, PromptStart::Continue));
         if self.state.current() == CodingAgentState::Closed {
             return Err(Error::SessionClosed);
         }
@@ -1193,13 +1195,13 @@ impl CodingRuntime {
         let event_failure = self.emitter.failure_token();
         let event_link = link_cancellation(&event_failure, &prompt_cancel);
 
-        let timer = self.start_wall_clock_timer(&prompt_cancel, time_used, limit.is_some());
+        let timer = self.start_wall_clock_timer(&prompt_cancel);
         let result = match start {
             PromptStart::Input(input) => {
                 self.process_input(input, SkillExpansion::Apply, &prompt_cancel)
                     .await
             }
-            PromptStart::Continue => self.continue_input(limit, &prompt_cancel).await,
+            PromptStart::Continue => self.continue_input(&prompt_cancel).await,
         };
         self.conversation().finish_prompt_timing();
         // Said here, while the stream is open and before a session that
@@ -1276,28 +1278,26 @@ impl CodingRuntime {
     /// Starts the task that ends a prompt which has taken too long.
     ///
     /// When the time is up the timer asks the loop to wrap up, and gives the
-    /// wrap-up answer [`WRAP_UP_GRACE`] to arrive.
-    /// Then it cancels the prompt rather than dropping it, so the loop unwinds
-    /// through its own checkpoints. Either way every tool call still has
-    /// its result recorded: a running call is cancelled and keeps its own
-    /// result, and a call not yet started is answered `Cancelled` without
-    /// running. The session stays open, and the next prompt gets a fresh
-    /// budget.
+    /// wrap-up answer [`WRAP_UP_GRACE`] to arrive. Then it cancels the prompt
+    /// rather than dropping it, so the loop unwinds through its own
+    /// checkpoints. Either way every tool call still has its result
+    /// recorded: a running call is cancelled and keeps its own result, and
+    /// a call not yet started is answered `Cancelled` without running. The
+    /// session stays open, and the next prompt gets a fresh budget.
     ///
-    /// `time_used` is what the prompt used before now. One that is already
-    /// `wrapping_up` has what is left of both.
-    fn start_wall_clock_timer(
-        &self,
-        prompt_cancel: &CancellationToken,
-        time_used: Duration,
-        wrapping_up: bool,
-    ) -> Option<WallClockTimer> {
+    /// A prompt that continues has what it left of both, and one that is
+    /// already wrapping up is not asked to again.
+    fn start_wall_clock_timer(&self, prompt_cancel: &CancellationToken) -> Option<WallClockTimer> {
         let timeout = self.config.wall_clock_timeout?;
-        let time_left = timeout
-            .saturating_add(WRAP_UP_GRACE)
-            .saturating_sub(time_used);
-        // A deadline too far away to represent never comes.
-        let deadline = Instant::now().checked_add(time_left)?;
+        let (time_used, wrapping_up) = {
+            let conversation = self.conversation();
+            (conversation.time_used(), conversation.limit.is_some())
+        };
+        let deadline = sleep(
+            timeout
+                .saturating_add(WRAP_UP_GRACE)
+                .saturating_sub(time_used),
+        );
         let stop = CancellationToken::new();
         let cancel = prompt_cancel.clone();
         let reason = self.interrupt_reason_handle();
@@ -1311,7 +1311,7 @@ impl CodingRuntime {
                     // does.
                     control.wrap_up(PromptLimit::WallClock);
                 }
-                sleep_until(deadline).await;
+                deadline.await;
             };
             tokio::select! {
                 () = watched.cancelled() => {}

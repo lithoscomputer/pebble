@@ -63,6 +63,10 @@ pub struct SessionLogEntry {
     /// every process that ran it. Absent once the prompt has its answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_used_ms: Option<u64>,
+    /// The limit the prompt under way had reached by then, while it still owes
+    /// its wrap-up answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrap_up:      Option<PromptLimit>,
     /// What changed.
     pub commit:       SessionCommit,
 }
@@ -84,10 +88,6 @@ pub enum SessionCommit {
         /// The new last turns, oldest first. Turns that are only valid
         /// together share an entry.
         messages: Vec<StoredMessage>,
-        /// The limit the prompt reached, while it still owes its wrap-up
-        /// answer after these turns.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        wrap_up:  Option<PromptLimit>,
     },
     /// Compaction replaced the conversation.
     HistoryReplaced {
@@ -144,6 +144,7 @@ impl SessionRecord {
             if let Some(record) = &mut folded {
                 record.updated_at = entry.timestamp;
                 record.time_used_ms = entry.time_used_ms;
+                record.wrap_up = entry.wrap_up;
                 record.resume_after(entry.event_seq);
             }
         }
@@ -154,9 +155,8 @@ impl SessionRecord {
         match (commit, folded) {
             (SessionCommit::Opened { record }, folded) => *folded = Some(*record),
             (_, None) => {}
-            (SessionCommit::Messages { messages, wrap_up }, Some(record)) => {
+            (SessionCommit::Messages { messages }, Some(record)) => {
                 record.messages.extend(messages);
-                record.wrap_up = wrap_up;
                 record.round_progress = matches!(
                     record.messages.last(),
                     Some(StoredMessage::Assistant { tool_calls, .. }) if !tool_calls.is_empty()

@@ -32,23 +32,25 @@ pub struct RoundProgress {
 
 impl RoundProgress {
     /// The result of the call named `call_id`, if it completed.
-    #[must_use]
-    pub fn result(&self, call_id: &str) -> Option<&ToolResult> {
+    pub(crate) fn result(&self, call_id: &str) -> Option<&ToolResult> {
         self.results
             .iter()
             .find(|result| result.tool_call_id == call_id)
     }
 
     /// Whether the call named `call_id` started.
-    #[must_use]
-    pub fn has_started(&self, call_id: &str) -> bool {
+    pub(crate) fn has_started(&self, call_id: &str) -> bool {
         self.started.iter().any(|started| started == call_id)
     }
 
     /// Whether the call named `call_id` was left pending and has no result.
-    #[must_use]
-    pub fn is_pending(&self, call_id: &str) -> bool {
+    pub(crate) fn is_pending(&self, call_id: &str) -> bool {
         self.result(call_id).is_none() && self.pending.iter().any(|pending| pending == call_id)
+    }
+
+    /// Whether the call named `call_id` has not started and has no result.
+    pub(crate) fn is_unstarted(&self, call_id: &str) -> bool {
+        self.result(call_id).is_none() && !self.has_started(call_id) && !self.is_pending(call_id)
     }
 }
 

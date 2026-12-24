@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use super::control::{actor_from_attribution, input_message, input_source_from_attribution};
 use super::retry::RetryEventBridge;
 use super::{CodingRuntime, PromptResources, PromptTotals, SessionModel, StateMachine};
-use crate::coding_agent::CodingInput;
+use crate::coding_agent::{CodingInput, millis};
 use crate::compaction::{
     CompactionControl, CompactionOutcome, CompactionReason, CompactionRequest, CompactionResult,
     check_context_usage, compact_context,
@@ -175,12 +175,10 @@ impl ConversationState {
     /// projection. A prompt that continues keeps the limit it reached and the
     /// time it has used.
     pub(super) fn begin_prompt(&mut self, continues: bool) {
-        self.limit = self.limit.filter(|_| continues && !self.is_answered());
-        self.time_used = if continues && !self.is_answered() {
-            self.time_used()
-        } else {
-            Duration::ZERO
-        };
+        if !continues || self.is_answered() {
+            self.limit = None;
+            self.time_used = Duration::ZERO;
+        }
         self.running_since = Some(ClockInstant::now());
         self.totals = PromptTotals::default();
         self.compaction_failed = false;
@@ -339,7 +337,6 @@ impl ConversationState {
                 .iter()
                 .map(Message::to_stored_message)
                 .collect(),
-            wrap_up:  self.wrap_up(),
         });
     }
 
@@ -366,8 +363,7 @@ impl ConversationState {
 
     /// [`time_used`](Self::time_used) in the stored form.
     pub(super) fn time_used_ms(&self) -> Option<u64> {
-        (!self.is_answered())
-            .then(|| u64::try_from(self.time_used().as_millis()).unwrap_or(u64::MAX))
+        (!self.is_answered()).then(|| millis(self.time_used()))
     }
 
     pub(super) fn replace_history(&mut self, history: History) {
@@ -412,8 +408,12 @@ impl ConversationState {
     }
 
     fn log(&self, commit: impl FnOnce() -> SessionCommit) {
-        self.emitter
-            .commit(&self.session_id, self.time_used_ms(), commit);
+        self.emitter.commit(
+            &self.session_id,
+            self.time_used_ms(),
+            self.wrap_up(),
+            commit,
+        );
     }
 
     fn acknowledge_projection(&mut self, messages: &[LlmMessage]) {
@@ -1114,15 +1114,13 @@ impl CodingRuntime {
 
         let content = input.assemble(content_after_skill_expansion(content, &expanded));
         let message = input_message(content, source);
-        self.drive_agent(Some(message), None, prompt_cancel).await
+        self.drive_agent(Some(message), prompt_cancel).await
     }
 
     /// Continues the unfinished prompt through the shared generic agent loop,
-    /// committing nothing before the model is asked. With `wrap_up`, only the
-    /// wrap-up answer is left to ask for.
+    /// committing nothing before the model is asked.
     pub(super) async fn continue_input(
         &mut self,
-        wrap_up: Option<agent::PromptLimit>,
         prompt_cancel: &CancellationToken,
     ) -> Result<Option<String>> {
         if self.state.current() == CodingAgentState::Closed {
@@ -1130,7 +1128,7 @@ impl CodingRuntime {
         }
         self.check_pump().await?;
         self.state.transition(CodingAgentState::Thinking);
-        self.drive_agent(None, wrap_up, prompt_cancel).await
+        self.drive_agent(None, prompt_cancel).await
     }
 
     /// Runs the generic loop, from `message` or from the conversation as it
@@ -1138,7 +1136,6 @@ impl CodingRuntime {
     async fn drive_agent(
         &mut self,
         message: Option<agent::UserMessage>,
-        wrap_up: Option<agent::PromptLimit>,
         prompt_cancel: &CancellationToken,
     ) -> Result<Option<String>> {
         self.ensure_coding_agent()?;
@@ -1152,7 +1149,10 @@ impl CodingRuntime {
             .take()
             .ok_or_else(|| Error::InvalidState("the coding agent was not built".to_owned()))?;
 
-        let result = match (message, wrap_up) {
+        // A prompt that continues after a limit has only its wrap-up answer left
+        // to ask for.
+        let limit = self.conversation().limit;
+        let result = match (message, limit) {
             (Some(message), _) => agent.prompt_with_cancellation(message, prompt_cancel).await,
             (None, Some(limit)) => {
                 agent

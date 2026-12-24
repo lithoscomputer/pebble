@@ -21,8 +21,8 @@ use pebble_coding_agent::test_support::{
 };
 use pebble_coding_agent::tools::RegisteredTool;
 use pebble_coding_agent::{
-    CodingAgent, CodingAgentOptions, CompactionOptions, Error, InterruptReason, ResumeMode,
-    ShutdownReason,
+    CodingAgent, CodingAgentBuilder, CodingAgentOptions, CompactionOptions, Error, InterruptReason,
+    ResumeMode, ShutdownReason,
 };
 use serde_json::json;
 use tokio::sync::Notify;
@@ -154,6 +154,17 @@ async fn build(client: Client, timeline: &Timeline) -> CodingAgent {
         .expect("the agent builds")
 }
 
+fn resume(client: Client, record: SessionRecord) -> CodingAgentBuilder {
+    CodingAgent::resume(client, environment(), record, ResumeMode::RecordedModel)
+}
+
+async fn shut_down(mut agent: CodingAgent) {
+    agent
+        .shutdown(ShutdownReason::Completed)
+        .await
+        .expect("the agent shuts down");
+}
+
 /// Stops a process at every point of a two-call round and lets another take
 /// over from what the log held at that point.
 #[tokio::test]
@@ -181,10 +192,7 @@ async fn a_takeover_at_any_point_finishes_the_prompt_and_repeats_no_effect() {
         .await
         .result
         .expect("the prompt succeeds");
-    agent
-        .shutdown(ShutdownReason::Completed)
-        .await
-        .expect("the agent shuts down");
+    shut_down(agent).await;
     let whole = first.all();
 
     let mut lost = 0;
@@ -200,14 +208,13 @@ async fn a_takeover_at_any_point_finishes_the_prompt_and_repeats_no_effect() {
             .messages
             .iter()
             .any(|message| matches!(message, StoredMessage::Assistant { .. }));
-        let mut successor =
-            CodingAgent::resume(client, environment(), record, ResumeMode::RecordedModel)
-                .tools([second.effect_tool()])
-                .session_log(Arc::new(second.clone()))
-                .event_sink(Arc::new(second.clone()))
-                .build()
-                .await
-                .expect("the record resumes");
+        let mut successor = resume(client, record)
+            .tools([second.effect_tool()])
+            .session_log(Arc::new(second.clone()))
+            .event_sink(Arc::new(second.clone()))
+            .build()
+            .await
+            .expect("the record resumes");
         let outcome = successor.continue_prompt().await.result;
 
         if let Err(error) = &outcome {
@@ -258,10 +265,7 @@ async fn a_takeover_at_any_point_finishes_the_prompt_and_repeats_no_effect() {
             .expect("the successor opened the session again");
         assert_eq!(third.messages, stored(&live));
         assert_eq!(third.round_progress, None);
-        successor
-            .shutdown(ShutdownReason::Completed)
-            .await
-            .expect("the successor shuts down");
+        shut_down(successor).await;
     }
     // Each call is lost at four stops: once its start is logged, its start is
     // published, it takes effect, and its completion is published.
@@ -288,10 +292,7 @@ async fn calls_sent_with_one_identifier_are_recovered_apart() {
         .await
         .result
         .expect("the prompt succeeds");
-    agent
-        .shutdown(ShutdownReason::Completed)
-        .await
-        .expect("the agent shuts down");
+    shut_down(agent).await;
     let mut held = entries(&first.all());
     let completed = held
         .iter()
@@ -302,13 +303,12 @@ async fn calls_sent_with_one_identifier_are_recovered_apart() {
     let second = Timeline::default();
     let (client, _) = scripted_client(vec![ScriptedCall::response(text_response("done"))]);
     let record = SessionRecord::from_log(&session_id, held).expect("the log opened the session");
-    let mut successor =
-        CodingAgent::resume(client, environment(), record, ResumeMode::RecordedModel)
-            .tools([second.effect_tool()])
-            .event_sink(Arc::new(second.clone()))
-            .build()
-            .await
-            .expect("the record resumes");
+    let mut successor = resume(client, record)
+        .tools([second.effect_tool()])
+        .event_sink(Arc::new(second.clone()))
+        .build()
+        .await
+        .expect("the record resumes");
     successor
         .continue_prompt()
         .await
@@ -328,10 +328,7 @@ async fn calls_sent_with_one_identifier_are_recovered_apart() {
     assert_eq!(*second_text, format!("{second_id} done"));
     assert_eq!(effects(&second.all(), first_id), 0);
     assert_eq!(effects(&second.all(), second_id), 1);
-    successor
-        .shutdown(ShutdownReason::Completed)
-        .await
-        .expect("the successor shuts down");
+    shut_down(successor).await;
 }
 
 /// Runs a prompt that is out of tool rounds after `call_1`, and whose model
@@ -360,10 +357,7 @@ async fn log_of_a_missed_wrap_up() -> (SessionId, Vec<SessionLogEntry>) {
         report.result,
         Err(Error::ToolRoundsExhausted { limit: 1 })
     ));
-    agent
-        .shutdown(ShutdownReason::Completed)
-        .await
-        .expect("the agent shuts down");
+    shut_down(agent).await;
     (session_id, entries(&first.all()))
 }
 
@@ -402,13 +396,12 @@ async fn a_takeover_after_a_limit_asks_only_for_the_wrap_up() {
             ScriptedCall::response(text_response("wrapped up")),
             ScriptedCall::response(text_response("next")),
         ]);
-        let mut successor =
-            CodingAgent::resume(client, environment(), record, ResumeMode::RecordedModel)
-                .tools([second.effect_tool()])
-                .session_log(Arc::new(second.clone()))
-                .build()
-                .await
-                .expect("the record resumes");
+        let mut successor = resume(client, record)
+            .tools([second.effect_tool()])
+            .session_log(Arc::new(second.clone()))
+            .build()
+            .await
+            .expect("the record resumes");
         let mut events = successor.subscribe();
 
         let report = successor.continue_prompt().await;
@@ -441,19 +434,16 @@ async fn a_takeover_after_a_limit_asks_only_for_the_wrap_up() {
             .collect();
         assert_eq!(choices, [Some(ToolChoice::None), Some(ToolChoice::Auto)]);
         assert_eq!(effects(&second.all(), "call_2"), 0);
-        for stop in 1..=entries(&second.all()).len() {
-            let held = entries(&second.all())[..stop].to_vec();
-            let record = SessionRecord::from_log(&session_id, held)
+        let held = entries(&second.all());
+        for stop in 1..=held.len() {
+            let record = SessionRecord::from_log(&session_id, held[..stop].to_vec())
                 .expect("the successor opened the session again");
             let answered = record.messages.iter().any(|message| {
                 matches!(message, StoredMessage::Assistant { content, .. } if content == "wrapped up")
             });
             assert_eq!(record.wrap_up.is_none(), answered, "third at {stop}");
         }
-        successor
-            .shutdown(ShutdownReason::Completed)
-            .await
-            .expect("the successor shuts down");
+        shut_down(successor).await;
     }
     // After the request, after the model asked for a tool, and after that call
     // got its result.
@@ -492,24 +482,16 @@ async fn a_takeover_has_the_time_the_prompt_had_left() {
         ])
         .delayed(Duration::from_secs(45)),
     );
-    let mut successor = CodingAgent::resume(
-        client,
-        environment(),
-        after_a_round.clone(),
-        ResumeMode::RecordedModel,
-    )
-    .options(CodingAgentOptions::default().with_wall_clock_timeout(Duration::from_secs(100)))
-    .build()
-    .await
-    .expect("the record resumes");
+    let mut successor = resume(client, after_a_round.clone())
+        .options(CodingAgentOptions::default().with_wall_clock_timeout(Duration::from_secs(100)))
+        .build()
+        .await
+        .expect("the record resumes");
     let started = Instant::now();
     let report = successor.continue_prompt().await;
     assert_eq!(report.limit, Some(PromptLimit::WallClock));
     assert_eq!(started.elapsed().as_secs(), 115);
-    successor
-        .shutdown(ShutdownReason::Completed)
-        .await
-        .expect("the successor shuts down");
+    shut_down(successor).await;
 
     for (record, allowed) in [(after_a_round, 130), (wrapping_up, 100), (out_of_time, 0)] {
         // The time between the processes.
@@ -518,14 +500,13 @@ async fn a_takeover_has_the_time_the_prompt_had_left() {
             ScriptedProvider::new(vec![ScriptedCall::response(text_response("too late")); 2])
                 .delayed(Duration::from_secs(150)),
         );
-        let mut successor =
-            CodingAgent::resume(client, environment(), record, ResumeMode::RecordedModel)
-                .options(
-                    CodingAgentOptions::default().with_wall_clock_timeout(Duration::from_secs(100)),
-                )
-                .build()
-                .await
-                .expect("the record resumes");
+        let mut successor = resume(client, record)
+            .options(
+                CodingAgentOptions::default().with_wall_clock_timeout(Duration::from_secs(100)),
+            )
+            .build()
+            .await
+            .expect("the record resumes");
         let started = Instant::now();
 
         let report = successor.continue_prompt().await;
@@ -543,10 +524,7 @@ async fn a_takeover_has_the_time_the_prompt_had_left() {
         assert!(used.is_some_and(|used| (160_000..161_000).contains(&used)));
         sleep(Duration::from_secs(1_000)).await;
         assert_eq!(successor.to_record().time_used_ms, used);
-        successor
-            .shutdown(ShutdownReason::Completed)
-            .await
-            .expect("the successor shuts down");
+        shut_down(successor).await;
     }
 }
 
@@ -563,7 +541,7 @@ async fn a_takeover_without_time_left_asks_for_the_wrap_up_at_once() {
     record.time_used_ms = Some(100_000);
     let (client, provider) =
         scripted_client(vec![ScriptedCall::response(text_response("wrapped up"))]);
-    let mut agent = CodingAgent::resume(client, environment(), record, ResumeMode::RecordedModel)
+    let mut agent = resume(client, record)
         .options(CodingAgentOptions::default().with_wall_clock_timeout(Duration::from_secs(100)))
         .build()
         .await
@@ -581,10 +559,7 @@ async fn a_takeover_without_time_left_asks_for_the_wrap_up_at_once() {
         Some(&ToolChoice::None)
     );
     assert_eq!(agent.to_record().time_used_ms, None, "the answer is in");
-    agent
-        .shutdown(ShutdownReason::Completed)
-        .await
-        .expect("the agent shuts down");
+    shut_down(agent).await;
 }
 
 /// The record's messages at the precision they are stored with.
@@ -616,7 +591,6 @@ async fn new_input_after_a_takeover_closes_the_open_round_without_running_it() {
         open,
         entry("ses_open", SessionCommit::Messages {
             messages: vec![calls],
-            wrap_up:  None,
         }),
         entry("ses_child", SessionCommit::ToolStarted {
             tool_call_id: "call_2".into(),
@@ -640,7 +614,7 @@ async fn new_input_after_a_takeover_closes_the_open_round_without_running_it() {
 
     let timeline = Timeline::default();
     let (client, _) = scripted_client(vec![ScriptedCall::response(text_response("ok"))]);
-    let mut agent = CodingAgent::resume(client, environment(), record, ResumeMode::RecordedModel)
+    let mut agent = resume(client, record)
         .tools([timeline.effect_tool()])
         .build()
         .await
@@ -657,10 +631,7 @@ async fn new_input_after_a_takeover_closes_the_open_round_without_running_it() {
         ("call_2".to_owned(), "Cancelled".to_owned(), true),
     ]);
     assert!(timeline.all().is_empty(), "no call ran");
-    agent
-        .shutdown(ShutdownReason::Completed)
-        .await
-        .expect("the agent shuts down");
+    shut_down(agent).await;
 }
 
 #[tokio::test]
@@ -688,10 +659,7 @@ async fn compaction_reaches_the_log() {
         .await
         .expect("the compaction succeeds");
     let live = agent.to_record();
-    agent
-        .shutdown(ShutdownReason::Completed)
-        .await
-        .expect("the agent shuts down");
+    shut_down(agent).await;
 
     let record = SessionRecord::from_log(live.scope.session_id(), entries(&timeline.all()))
         .expect("the log opened the session");
@@ -806,10 +774,7 @@ async fn a_call_cancelled_while_its_start_is_logged_does_not_run() {
         "Cancelled".to_owned(),
         true
     )]);
-    agent
-        .shutdown(ShutdownReason::Completed)
-        .await
-        .expect("the agent shuts down");
+    shut_down(agent).await;
 }
 
 /// Pebble adds a reminder to the conversation after ten turns without a task
@@ -827,10 +792,7 @@ async fn a_log_that_stops_near_a_task_reminder_can_be_continued() {
             .expect("the prompt succeeds");
     }
     let session_id = agent.session().session_id().clone();
-    agent
-        .shutdown(ShutdownReason::Completed)
-        .await
-        .expect("the agent shuts down");
+    shut_down(agent).await;
 
     let whole = entries(&timeline.all());
     let mut reminded = false;
@@ -846,19 +808,15 @@ async fn a_log_that_stops_near_a_task_reminder_can_be_continued() {
             None | Some(StoredMessage::Assistant { .. })
         );
         let (client, _) = scripted_client(vec![ScriptedCall::response(text_response("ok"))]);
-        let mut successor =
-            CodingAgent::resume(client, environment(), record, ResumeMode::RecordedModel)
-                .build()
-                .await
-                .expect("the record resumes");
+        let mut successor = resume(client, record)
+            .build()
+            .await
+            .expect("the record resumes");
 
         let outcome = successor.continue_prompt().await.result;
 
         assert_eq!(outcome.is_err(), answered, "stopped at {stop}: {outcome:?}");
-        successor
-            .shutdown(ShutdownReason::Completed)
-            .await
-            .expect("the successor shuts down");
+        shut_down(successor).await;
     }
     assert!(reminded, "the conversation got its reminder");
 }

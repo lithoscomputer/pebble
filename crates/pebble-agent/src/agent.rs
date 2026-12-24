@@ -1028,11 +1028,6 @@ impl Agent {
             let run_unstarted = matches!(start, PromptStart::Continue | PromptStart::Resume(_));
             self.recover_round(run_unstarted, prompt_cancel).await?;
         }
-        let mut progress = if recovering {
-            self.paused
-        } else {
-            PromptProgress::default()
-        };
         // Set once the conversation asks for the wrap-up.
         let mut wrap_up = None;
         let mut next_message = None;
@@ -1044,8 +1039,14 @@ impl Agent {
             PromptStart::Resume(given) => answers = given,
         }
         let calls = self.pending_calls();
+        // What was paused belongs to this prompt only if an open round links
+        // the two.
+        let mut progress = if recovering || !calls.is_empty() {
+            self.paused
+        } else {
+            PromptProgress::default()
+        };
         if !calls.is_empty() {
-            progress = self.paused;
             let turn = progress.turns.saturating_sub(1);
             let pending_calls = self
                 .resume_round(turn, calls, answers, prompt_cancel)
@@ -1375,49 +1376,34 @@ impl Agent {
     ) -> Result<()> {
         let calls = pending_calls(&self.messages);
         let run = run_unstarted && self.config.max_tool_rounds != Some(0);
-        let round_cancel = if run {
-            self.control.round_cancel()
+        let round_cancel = self.control.round_cancel().child_token();
+        if !run {
+            round_cancel.cancel();
+        }
+        let progress = self.round_progress.as_ref();
+        let ran = calls
+            .iter()
+            .filter(|call| run && progress.is_some_and(|progress| progress.is_unstarted(&call.id)))
+            .count();
+        let tools = if ran == 0 {
+            ToolCatalog::default()
         } else {
-            let fired = CancellationToken::new();
-            fired.cancel();
-            fired
+            self.discover_unless_cancelled(0, &round_cancel)
+                .await?
+                .unwrap_or_default()
         };
-        let tools = self
-            .discover_unless_cancelled(0, &round_cancel)
-            .await?
-            .unwrap_or_default();
         let round = last_round(&self.messages).0;
         let execution = self
             .execute_tools(0, &calls, &round, &tools, prompt_cancel, &round_cancel)
             .await;
-        let progress = self.round_progress.take().unwrap_or_default();
-        let unstarted = calls
-            .iter()
-            .filter(|call| {
-                progress.result(&call.id).is_none()
-                    && !progress.has_started(&call.id)
-                    && !progress.is_pending(&call.id)
-            })
-            .count();
-        let ran = if run { unstarted } else { 0 };
+        self.round_progress = None;
         self.paused = PromptProgress {
             turns:       0,
             tool_calls:  ran,
             tool_rounds: usize::from(ran > 0),
         };
-        let (answered, results): (Vec<ToolCall>, Vec<ToolResult>) = calls
-            .into_iter()
-            .zip(execution.results)
-            .filter_map(|(call, result)| Some((call, result?)))
-            .unzip();
-        if !results.is_empty() {
-            let cancelled = prompt_cancel.is_cancelled() || round_cancel.is_cancelled();
-            self.commit_tool_results(&answered, &results, cancelled);
-        }
-        match execution.system_error {
-            Some(source) => Err(AgentError::ToolSystem { source }),
-            None => Ok(()),
-        }
+        let cancelled = prompt_cancel.is_cancelled() || round_cancel.is_cancelled();
+        self.commit_answered(calls, execution, cancelled).map(drop)
     }
 
     /// The configured limit a prompt that has come as far as `progress` has
@@ -1736,18 +1722,31 @@ impl Agent {
     fn commit_round(
         &mut self,
         calls: Vec<ToolCall>,
+        mut execution: ToolRoundExecution,
+        cancelled: bool,
+    ) -> Result<Vec<ToolCall>> {
+        if cancelled || execution.system_error.is_some() {
+            for (call, result) in calls.iter().zip(&mut execution.results) {
+                if result.is_none() {
+                    let outcome = ToolOutcome::failure(ToolErrorKind::Cancelled, CANCELLED);
+                    *result = self.complete_tool(call, outcome, None).result;
+                }
+            }
+        }
+        self.commit_answered(calls, execution, cancelled)
+    }
+
+    /// Commits the results a round has and returns the calls without one.
+    fn commit_answered(
+        &mut self,
+        calls: Vec<ToolCall>,
         execution: ToolRoundExecution,
         cancelled: bool,
     ) -> Result<Vec<ToolCall>> {
-        let may_wait = !cancelled && execution.system_error.is_none();
         let mut answered = Vec::with_capacity(calls.len());
         let mut results = Vec::with_capacity(calls.len());
         let mut pending = Vec::new();
-        for (call, mut result) in calls.into_iter().zip(execution.results) {
-            if result.is_none() && !may_wait {
-                let cancelled = ToolOutcome::failure(ToolErrorKind::Cancelled, CANCELLED);
-                result = self.complete_tool(&call, cancelled, None).result;
-            }
+        for (call, result) in calls.into_iter().zip(execution.results) {
             match result {
                 Some(result) => {
                     answered.push(call);

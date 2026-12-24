@@ -262,7 +262,7 @@ fn continuation_of(record: &SessionRecord, committed_output: bool) -> FailoverCo
 }
 
 /// A duration in whole milliseconds, as the events carry time.
-fn millis(duration: Duration) -> u64 {
+pub(crate) fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 

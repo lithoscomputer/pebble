@@ -1077,11 +1077,11 @@ async fn a_pending_call_that_started_again_can_be_lost() {
         pending()
     })
     .expect("the tool is valid");
-    let model = |script: Vec<Response>| ScriptedModel {
-        responses: Mutex::new(script.into()),
+    let model = ScriptedModel {
+        responses: Mutex::new([asks_for(&["device"])].into()),
         requests:  Arc::clone(&fixture.requests),
     };
-    let mut agent = Agent::builder(model(vec![asks_for(&["device"])]), "test/model")
+    let mut agent = Agent::builder(model, "test/model")
         .tools([device])
         .tool_middleware(Arc::new(Gate {
             open: Arc::clone(&fixture.open),
@@ -1093,7 +1093,8 @@ async fn a_pending_call_that_started_again_can_be_lost() {
     fixture.open.store(true, Ordering::SeqCst);
     dies_during(agent.resume_prompt([ToolAnswer::run("call_0")])).await;
 
-    let mut successor = Agent::builder(model(vec![answer("done")]), "test/model")
+    let mut successor = fixture
+        .builder([answer("done")])
         .messages(agent.messages().to_vec())
         .round_progress(stored.get())
         .build()
