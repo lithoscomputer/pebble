@@ -1831,15 +1831,28 @@ impl Agent {
             return results;
         }
 
-        let sequential = round.iter().any(|call| {
+        let is_ordered = |call: &ToolCall| {
             tools
                 .find_by_name(&call.name)
                 .is_some_and(|tool| tool.scheduling() == ToolScheduling::Sequential)
-        });
-        if sequential {
+        };
+        if round.iter().any(is_ordered) {
             let mut results = Vec::with_capacity(calls.len());
+            let mut is_pending = false;
+            let mut is_ordered_pending = false;
             for call in calls {
-                results.push(self.execute_tool(turn, call, tools, cancel).await);
+                let is_ordered = is_ordered(call);
+                let executed = if is_ordered_pending || (is_ordered && is_pending) {
+                    self.answer_without_running(call, cancel)
+                        .unwrap_or_else(|| self.refuse_after_pending(call))
+                } else {
+                    self.execute_tool(turn, call, tools, cancel).await
+                };
+                if executed.result.is_none() {
+                    is_pending = true;
+                    is_ordered_pending |= is_ordered;
+                }
+                results.push(executed);
             }
             results
         } else {
@@ -1932,13 +1945,25 @@ impl Agent {
     }
 
     fn refuse_exclusive_peer(&self, call: &ToolCall) -> ExecutedCall {
+        self.refuse(
+            call,
+            "this tool did not run because an exclusive tool must run alone in its round",
+        )
+    }
+
+    fn refuse_after_pending(&self, call: &ToolCall) -> ExecutedCall {
+        self.refuse(
+            call,
+            "this tool did not run because an earlier call of its round had no result yet and the \
+             two must run in order; call it again if it is still needed",
+        )
+    }
+
+    fn refuse(&self, call: &ToolCall, reason: &str) -> ExecutedCall {
         self.start_tool(call);
         self.complete_tool(
             call,
-            ToolOutcome::failure(
-                ToolErrorKind::Denied,
-                "this tool did not run because an exclusive tool must run alone in its round",
-            ),
+            ToolOutcome::failure(ToolErrorKind::Denied, reason),
             None,
         )
     }

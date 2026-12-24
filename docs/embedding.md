@@ -655,6 +655,10 @@ take hours to answer. The prompt does not have to wait. A `ToolService` or a
 calls of the round finish, and `prompt` returns with the call in
 `PromptOutcome::pending_calls`. The process can then end.
 
+A tool with `ToolScheduling::Sequential` never runs ahead of a pending call, and
+no later call runs ahead of a pending `Sequential` one. Such a call is refused,
+and the model can ask for it again once it has the pending result.
+
 The messages show which calls are pending, so an agent built later from the
 same messages continues the prompt with the answers:
 
