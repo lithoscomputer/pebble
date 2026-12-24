@@ -1923,7 +1923,8 @@ impl CodingAgent {
     /// A prompt that stopped after it reached a limit, but before its wrap-up
     /// answer, is asked for that answer only: it can call no tool, and the
     /// calls of an open round that never started are answered as `Cancelled`.
-    /// Any other prompt starts its count of model turns and tool rounds over.
+    /// Any other prompt has the model turns and tool rounds it had left, in
+    /// this process or another. The open round is one it has used.
     ///
     /// Under a wall-clock timeout, the prompt has the time it had left. The
     /// time it ran before counts, in this process or another, and the time in
@@ -2097,6 +2098,7 @@ impl CodingAgent {
         // up: then only the answer is left, in the time that is left.
         if record.wrap_up.is_none() {
             record.time_used_ms = None;
+            record.prompt_progress = None;
         }
         let continuation = continuation_of(&record, committed_output);
         let _ = self.inner.shutdown(ShutdownReason::Error).await;

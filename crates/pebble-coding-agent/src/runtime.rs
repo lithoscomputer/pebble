@@ -337,6 +337,7 @@ impl CodingRuntime {
             record.round_progress,
             record.wrap_up,
             record.time_used_ms,
+            record.prompt_progress,
         );
         Ok(session)
     }
@@ -453,19 +454,25 @@ impl CodingRuntime {
             .clone_from(&conversation.round_progress);
         record.wrap_up = conversation.wrap_up();
         record.time_used_ms = conversation.time_used_ms();
+        record.prompt_progress = conversation.prompt_progress();
         drop(conversation);
         record
     }
 
     /// Opens this session in the log with the record it starts from.
     fn log_opened(&self) {
-        let (time_used_ms, wrap_up) = {
+        let (time_used_ms, prompt_progress, wrap_up) = {
             let conversation = self.conversation();
-            (conversation.time_used_ms(), conversation.wrap_up())
+            (
+                conversation.time_used_ms(),
+                conversation.prompt_progress(),
+                conversation.wrap_up(),
+            )
         };
         self.emitter.commit(
             self.session_scope.session_id(),
             time_used_ms,
+            prompt_progress,
             wrap_up,
             || SessionCommit::Opened {
                 record: Box::new(self.to_record()),
@@ -1157,7 +1164,8 @@ impl CodingRuntime {
     /// the tool calls that already have their results are not run again.
     ///
     /// A prompt that reached a limit and has not given its wrap-up answer is
-    /// asked only for that. The time the prompt has used still counts.
+    /// asked only for that. The time, model turns, and tool rounds the prompt
+    /// has used still count.
     ///
     /// # Errors
     ///

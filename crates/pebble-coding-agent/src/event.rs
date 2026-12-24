@@ -37,7 +37,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
-use pebble_agent::PromptLimit;
+use pebble_agent::{PromptLimit, PromptProgress};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -447,6 +447,7 @@ impl Emitter {
         &self,
         session_id: &SessionId,
         time_used_ms: Option<u64>,
+        prompt_progress: Option<PromptProgress>,
         wrap_up: Option<PromptLimit>,
         commit: impl FnOnce() -> SessionCommit,
     ) {
@@ -463,6 +464,7 @@ impl Emitter {
             event_seq: 0,
             timestamp: SystemTime::now(),
             time_used_ms,
+            prompt_progress,
             wrap_up,
             commit: commit(),
         })));
