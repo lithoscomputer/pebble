@@ -18,7 +18,7 @@ use std::time::SystemTime;
 mod tool_call;
 
 use lithos_llm::types::{ContentPart, ToolCall, ToolResult};
-use pebble_agent::{PromptLimit, RoundProgress};
+use pebble_agent::{PromptLimit, PromptProgress, RoundProgress};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::SessionScope;
@@ -105,6 +105,14 @@ pub struct SessionRecord {
     /// last entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_used_ms: Option<u64>,
+
+    /// The model turns and tool rounds the last prompt has used, while it is
+    /// unfinished.
+    ///
+    /// Continuing the prompt counts these toward its limits. A round the record
+    /// leaves open is one of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_progress: Option<PromptProgress>,
 }
 
 impl SessionRecord {
@@ -124,6 +132,7 @@ impl SessionRecord {
             round_progress: None,
             wrap_up: None,
             time_used_ms: None,
+            prompt_progress: None,
         }
     }
 

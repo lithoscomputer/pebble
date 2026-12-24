@@ -16,9 +16,9 @@ use lithos_llm::types::{
 };
 use pebble_agent::{
     Agent, AgentBuilder, AgentConfig, AgentControlHandle, AgentError, AgentEvent, AgentState,
-    ConversationProjection, ModelService, PromptLimit, RoundProgress, Tool, ToolAnswer,
-    ToolCallNext, ToolCallRequest, ToolCatalog, ToolDiscoveryNext, ToolErrorKind, ToolMiddleware,
-    ToolOutcome, ToolOutputMetadata, ToolScheduling, ToolSystemError, TurnContext,
+    ConversationProjection, ModelService, PromptLimit, PromptProgress, RoundProgress, Tool,
+    ToolAnswer, ToolCallNext, ToolCallRequest, ToolCatalog, ToolDiscoveryNext, ToolErrorKind,
+    ToolMiddleware, ToolOutcome, ToolOutputMetadata, ToolScheduling, ToolSystemError, TurnContext,
 };
 use serde_json::json;
 use tokio::sync::broadcast;
@@ -1065,6 +1065,112 @@ async fn an_answer_can_come_before_the_round_is_recovered() {
         fate("call_3", "cancelled"),
         fate("call_1", "answered"),
     ]);
+}
+
+/// The round that is open when a process dies was paid for by that process. The
+/// next one finishes it without paying again, and a call may have been pending
+/// in it all along.
+#[tokio::test]
+async fn a_restart_has_the_turns_and_rounds_that_were_left() {
+    let limits = |max_turns, max_tool_rounds| AgentConfig {
+        max_turns,
+        max_tool_rounds,
+        ..AgentConfig::default()
+    };
+    // The prompt ran two rounds, the open one included.
+    for (config, limit, rounds, last_call) in [
+        (
+            limits(Some(2), None),
+            Some(PromptLimit::ModelTurns { max: 2 }),
+            2,
+            "ran",
+        ),
+        (
+            limits(None, Some(2)),
+            Some(PromptLimit::ToolRounds { max: 2 }),
+            2,
+            "ran",
+        ),
+        (
+            limits(None, Some(3)),
+            Some(PromptLimit::ToolRounds { max: 3 }),
+            3,
+            "ran",
+        ),
+        (limits(None, Some(4)), None, 3, "ran"),
+        // A new process may allow less. Then the open round is over the limit.
+        (
+            limits(None, Some(1)),
+            Some(PromptLimit::ToolRounds { max: 1 }),
+            2,
+            "cancelled",
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let (messages, open_round) = a_round_cut_short(&fixture).await;
+        let mut used = PromptProgress::default();
+        used.add_response(&asks_for(&["local"]));
+        used.add_response(&asks_for(&["local", "device", "stuck", "local"]));
+        let mut script = vec![answer("done")];
+        if rounds == 3 {
+            script.insert(0, asks_for(&["local"]));
+        }
+        let mut second = fixture
+            .builder([])
+            .tools([stuck()])
+            .config(config.clone())
+            .messages(messages)
+            .round_progress(open_round)
+            .prompt_progress(used)
+            .build()
+            .expect("the agent builds");
+        let outcome = second.continue_prompt().await.expect("the round recovers");
+        assert_eq!(outcome.progress(), used, "the round counts once");
+        assert_eq!(fates(second.messages())[2], fate("call_3", last_call));
+
+        // Then a third process gets the answer to the pending call.
+        let mut third = fixture
+            .builder(script)
+            .config(config)
+            .messages(second.messages().to_vec())
+            .prompt_progress(outcome.progress())
+            .build()
+            .expect("the agent builds");
+        let outcome = third
+            .resume_prompt([supplied("call_1", "photo")])
+            .await
+            .expect("the prompt resumes");
+
+        assert_eq!(outcome.limit(), limit);
+        assert_eq!(outcome.text(), "done");
+        assert_eq!(
+            (outcome.turn_count(), outcome.tool_round_count()),
+            (rounds + 1, rounds)
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_aborted_prompt_continues_with_the_rounds_it_had_left() {
+    let fixture = Fixture::new();
+    let mut agent = agent_that_ends_its_round(
+        &fixture,
+        [
+            asks_for(&["ending"]),
+            answer("continued"),
+            asks_for(&["local"]),
+            answer("next"),
+        ],
+        |control| assert!(control.abort()),
+    );
+    let aborted = agent.prompt("work").await;
+    assert!(matches!(aborted, Err(AgentError::Aborted)), "{aborted:?}");
+
+    let outcome = agent.continue_prompt().await.expect("the prompt continues");
+    assert_eq!((outcome.turn_count(), outcome.tool_round_count()), (2, 1));
+
+    let outcome = agent.prompt("again").await.expect("the prompt completes");
+    assert_eq!((outcome.turn_count(), outcome.tool_round_count()), (2, 1));
 }
 
 /// A call that was pending and then allowed to run is lost like any other when

@@ -12,11 +12,11 @@
 //! The serialized form of [`SessionLogEntry`] is public API and evolves by
 //! addition: new kinds of commit and new optional members.
 
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use lithos_llm::types::ToolResult;
-use pebble_agent::{PromptLimit, RoundProgress};
+use pebble_agent::{PromptLimit, PromptProgress, RoundProgress};
 use serde::{Deserialize, Serialize};
 
 use crate::SessionId;
@@ -51,24 +51,39 @@ pub struct SessionLogEntry {
     /// The event stream of the session's tree, as
     /// [`CodingAgentEvent::stream_id`](crate::events::CodingAgentEvent::stream_id)
     /// names it.
-    pub stream_id:    String,
+    pub stream_id:       String,
     /// The session whose conversation changed: the root or a subagent.
-    pub session_id:   SessionId,
+    pub session_id:      SessionId,
     /// The last event committed to the stream before this entry.
-    pub event_seq:    u64,
+    pub event_seq:       u64,
     /// When the change was committed.
     #[serde(with = "rfc3339_millis")]
-    pub timestamp:    SystemTime,
+    pub timestamp:       SystemTime,
     /// How long the prompt under way had run by then, in milliseconds, over
     /// every process that ran it. Absent once the prompt has its answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub time_used_ms: Option<u64>,
+    pub time_used_ms:    Option<u64>,
+    /// The model turns and tool rounds the prompt under way had used by then,
+    /// over every process that ran it. Absent once the prompt has its answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_progress: Option<PromptProgress>,
     /// The limit the prompt under way had reached by then, while it still owes
     /// its wrap-up answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wrap_up:      Option<PromptLimit>,
+    pub wrap_up:         Option<PromptLimit>,
     /// What changed.
-    pub commit:       SessionCommit,
+    pub commit:          SessionCommit,
+}
+
+/// What one prompt has used of its limits, over every process that ran it.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct PromptUse {
+    /// The limit the prompt reached, once it is wrapping up.
+    pub(crate) limit:     Option<PromptLimit>,
+    /// How long the prompt has run.
+    pub(crate) time_used: Duration,
+    /// The model turns and tool rounds the prompt has used.
+    pub(crate) progress:  PromptProgress,
 }
 
 /// What one [`SessionLogEntry`] changed.
@@ -144,6 +159,7 @@ impl SessionRecord {
             if let Some(record) = &mut folded {
                 record.updated_at = entry.timestamp;
                 record.time_used_ms = entry.time_used_ms;
+                record.prompt_progress = entry.prompt_progress;
                 record.wrap_up = entry.wrap_up;
                 record.resume_after(entry.event_seq);
             }

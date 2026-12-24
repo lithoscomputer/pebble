@@ -6,7 +6,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use lithos_llm::Client;
-use lithos_llm::types::{ContentPart, ToolCall, ToolChoice, ToolResult};
+use lithos_llm::types::{ContentPart, ErrorKind as LlmErrorKind, ToolCall, ToolChoice, ToolResult};
 use pebble_agent::{AgentError, PromptLimit, SessionId, SessionScope, ToolScheduling};
 use pebble_coding_agent::environment::Environment;
 use pebble_coding_agent::events::{
@@ -16,8 +16,8 @@ use pebble_coding_agent::state::{
     InputContent, SessionCommit, SessionLog, SessionLogEntry, SessionRecord, StoredMessage,
 };
 use pebble_coding_agent::test_support::{
-    MockEnvironment, ScriptedCall, ScriptedCompletion, ScriptedProvider, client_from,
-    multi_tool_call_response, scripted_client, text_response, tool_call_response,
+    MockEnvironment, ScriptedCall, ScriptedCompletion, ScriptedFailure, ScriptedProvider,
+    client_from, multi_tool_call_response, scripted_client, text_response, tool_call_response,
 };
 use pebble_coding_agent::tools::RegisteredTool;
 use pebble_coding_agent::{
@@ -156,6 +156,18 @@ async fn build(client: Client, timeline: &Timeline) -> CodingAgent {
 
 fn resume(client: Client, record: SessionRecord) -> CodingAgentBuilder {
     CodingAgent::resume(client, environment(), record, ResumeMode::RecordedModel)
+}
+
+/// A session whose prompt was committed and never answered.
+fn unanswered(session_id: &str) -> SessionRecord {
+    let mut record = SessionRecord::new(SessionScope::root(SessionId::new(session_id)));
+    record.provider = Some("test".into());
+    record.model = Some("model".into());
+    record.messages = vec![StoredMessage::User {
+        content:   "go".into(),
+        timestamp: UNIX_EPOCH,
+    }];
+    record
 }
 
 async fn shut_down(mut agent: CodingAgent) {
@@ -450,20 +462,156 @@ async fn a_takeover_after_a_limit_asks_only_for_the_wrap_up() {
     assert_eq!(wrapping_up, 3);
 }
 
-/// The clock is paused, so the time a prompt takes is the time it is allowed.
-/// A time limit is 100 seconds here, and 60 more for the wrap-up.
-#[tokio::test(start_paused = true)]
-async fn a_takeover_has_the_time_the_prompt_had_left() {
-    let (session_id, whole) = log_of_a_missed_wrap_up().await;
-    let round_ended = whole
+/// The record a process leaves when it stops right after its first tool round.
+fn after_a_round(session_id: &SessionId, log: &[SessionLogEntry]) -> SessionRecord {
+    let round_ended = log
         .iter()
         .position(|entry| {
             matches!(&entry.commit, SessionCommit::Messages { messages, .. }
                 if matches!(messages.as_slice(), [StoredMessage::ToolResults { .. }]))
         })
         .expect("the round was logged");
-    let after_a_round = SessionRecord::from_log(&session_id, whole[..=round_ended].to_vec())
-        .expect("the log opened the session");
+    SessionRecord::from_log(session_id, log[..=round_ended].to_vec())
+        .expect("the log opened the session")
+}
+
+/// The model turns that ask for tools.
+fn rounds(record: &SessionRecord) -> usize {
+    record
+        .messages
+        .iter()
+        .filter(|message| {
+            matches!(message, StoredMessage::Assistant { tool_calls, .. } if !tool_calls.is_empty())
+        })
+        .count()
+}
+
+/// Continues `record` with a model that asks for a tool as long as it may.
+/// Checks that the prompt ran two rounds in all and then wrapped up, and
+/// returns the log of this process.
+async fn finish_two_rounds(
+    record: SessionRecord,
+    options: CodingAgentOptions,
+    limit: PromptLimit,
+) -> Vec<SessionLogEntry> {
+    let used = rounds(&record);
+    let mut script: Vec<_> = (used..2)
+        .map(|round| {
+            let id = format!("later_{round}");
+            ScriptedCall::response(tool_call_response("effect", &id, json!({})))
+        })
+        .collect();
+    script.push(ScriptedCall::response(text_response("wrapped up")));
+    let requests = script.len();
+    let timeline = Timeline::default();
+    let (client, provider) = scripted_client(script);
+    let mut agent = resume(client, record)
+        .options(options)
+        .tools([timeline.effect_tool()])
+        .session_log(Arc::new(timeline.clone()))
+        .build()
+        .await
+        .expect("the record resumes");
+
+    let report = agent.continue_prompt().await;
+
+    assert_eq!(report.limit, Some(limit), "{used} rounds were used");
+    assert_eq!(
+        report.result.expect("the wrap-up answers").text.as_deref(),
+        Some("wrapped up")
+    );
+    let choices: Vec<_> = provider
+        .requests()
+        .iter()
+        .map(|request| request.tool_choice().cloned())
+        .collect();
+    let mut expected = vec![Some(ToolChoice::Auto); requests - 1];
+    expected.push(Some(ToolChoice::None));
+    assert_eq!(choices, expected, "{used} rounds were used");
+    let record = agent.to_record();
+    assert_eq!(rounds(&record), 2);
+    assert_eq!(record.prompt_progress, None, "the answer is in");
+    shut_down(agent).await;
+    entries(&timeline.all())
+}
+
+/// Stops a process at every point, and the one that takes over from it too.
+#[tokio::test]
+async fn processes_that_keep_stopping_share_one_budget() {
+    for (options, limit) in [
+        (
+            CodingAgentOptions::default().with_max_tool_rounds(2),
+            PromptLimit::ToolRounds { max: 2 },
+        ),
+        (
+            CodingAgentOptions::default().with_max_turns(2),
+            PromptLimit::ModelTurns { max: 2 },
+        ),
+    ] {
+        let record = unanswered("ses_budget");
+        let session_id = record.scope.session_id().clone();
+
+        let first = finish_two_rounds(record, options.clone(), limit).await;
+        // The last entry is the answer.
+        for stop in 1..first.len() {
+            let record = SessionRecord::from_log(&session_id, first[..stop].to_vec())
+                .expect("the log opened the session");
+            let second = finish_two_rounds(record, options.clone(), limit).await;
+            for stop in 1..second.len() {
+                let record = SessionRecord::from_log(&session_id, second[..stop].to_vec())
+                    .expect("the successor opened the session again");
+                finish_two_rounds(record, options.clone(), limit).await;
+            }
+        }
+    }
+}
+
+/// Continuing after a failed model call goes on with the same budget, and new
+/// input starts another.
+#[tokio::test]
+async fn a_prompt_continued_in_the_same_process_keeps_its_budget() {
+    let ask = |id: &str| ScriptedCall::response(tool_call_response("effect", id, json!({})));
+    let timeline = Timeline::default();
+    let (client, provider) = scripted_client(vec![
+        ask("call_1"),
+        ScriptedCall::Failure(ScriptedFailure::terminal(
+            LlmErrorKind::InvalidRequest,
+            "refused",
+        )),
+        ask("call_2"),
+        ScriptedCall::response(text_response("wrapped up")),
+        ask("call_3"),
+        ScriptedCall::response(text_response("done")),
+    ]);
+    let mut agent = CodingAgent::builder(client, environment())
+        .model("test/model")
+        .options(CodingAgentOptions::default().with_max_tool_rounds(2))
+        .tools([timeline.effect_tool()])
+        .build()
+        .await
+        .expect("the agent builds");
+    assert!(agent.prompt("go").await.result.is_err());
+
+    let report = agent.continue_prompt().await;
+    assert_eq!(report.limit, Some(PromptLimit::ToolRounds { max: 2 }));
+    assert!(report.result.is_ok());
+
+    let report = agent.prompt("go on").await;
+    assert_eq!(report.limit, None);
+    assert_eq!(
+        report.result.expect("the model answers").text.as_deref(),
+        Some("done")
+    );
+    assert_eq!(provider.call_count(), 6);
+    shut_down(agent).await;
+}
+
+/// The clock is paused, so the time a prompt takes is the time it is allowed.
+/// A time limit is 100 seconds here, and 60 more for the wrap-up.
+#[tokio::test(start_paused = true)]
+async fn a_takeover_has_the_time_the_prompt_had_left() {
+    let (session_id, whole) = log_of_a_missed_wrap_up().await;
+    let after_a_round = after_a_round(&session_id, &whole);
     let wrapping_up =
         SessionRecord::from_log(&session_id, whole).expect("the log opened the session");
     assert_eq!(after_a_round.time_used_ms, Some(30_000));
@@ -531,13 +679,7 @@ async fn a_takeover_has_the_time_the_prompt_had_left() {
 /// A process can stop between running out of time and asking for the wrap-up.
 #[tokio::test]
 async fn a_takeover_without_time_left_asks_for_the_wrap_up_at_once() {
-    let mut record = SessionRecord::new(SessionScope::root(SessionId::new("ses_late")));
-    record.provider = Some("test".into());
-    record.model = Some("model".into());
-    record.messages = vec![StoredMessage::User {
-        content:   "go".into(),
-        timestamp: UNIX_EPOCH,
-    }];
+    let mut record = unanswered("ses_late");
     record.time_used_ms = Some(100_000);
     let (client, provider) =
         scripted_client(vec![ScriptedCall::response(text_response("wrapped up"))]);
@@ -630,6 +772,29 @@ async fn input_that_is_not_committed_leaves_the_limit_in_place() {
     );
     shut_down(agent).await;
 
+    // The rounds the prompt used stand as well, before it has been asked to
+    // wrap up. This agent has run nothing when it refuses the input.
+    let record = after_a_round(&session_id, &whole);
+    assert_eq!(record.wrap_up, None);
+    let used = record.prompt_progress;
+    assert_eq!(
+        used.map(|used| (used.turns, used.tool_rounds)),
+        Some((1, 1))
+    );
+    let (client, _) = scripted_client(vec![ScriptedCall::response(text_response("wrapped up"))]);
+    let mut agent = resume(client, record)
+        .options(CodingAgentOptions::default().with_max_tool_rounds(1))
+        .build()
+        .await
+        .expect("the record resumes");
+    for _ in 0..2 {
+        let refused = agent.prompt(Vec::<ContentPart>::new()).await;
+        assert!(refused.result.is_err());
+        assert_eq!(agent.to_record().prompt_progress, used);
+    }
+    assert_eq!(agent.continue_prompt().await.limit, limit);
+    shut_down(agent).await;
+
     // A process that stops anywhere around the commit of the input. The round
     // it starts from is open, so that is closed first.
     let asked = whole
@@ -667,6 +832,13 @@ async fn input_that_is_not_committed_leaves_the_limit_in_place() {
             limit.filter(|_| !replaced),
             "stopped at {stop}"
         );
+        if let Some(used) = record.prompt_progress {
+            assert_eq!(
+                used.turns,
+                if replaced { 0 } else { 2 },
+                "stopped at {stop}"
+            );
+        }
     }
     assert!(closed_round, "a stop between the round and the input");
 }
