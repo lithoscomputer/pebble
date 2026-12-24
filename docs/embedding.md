@@ -121,10 +121,13 @@ If the first process stopped in the middle of a tool round, `continue_prompt`
 finishes the round before it asks the model again. A call that completed keeps
 its result. A call that never started runs. A call that started without
 completing is not run again, and the model is told that its result was lost.
-The record's `round_progress` holds these facts, so an application that knows
+A call that was waiting for a tool approval has not run its tool, so it goes
+through the middleware again, which asks for the approval again. The record's
+`round_progress` holds these facts, so an application that knows
 what became of a call can add its result there, or drop the call from `started`
 to have it run, before it resumes. `prompt` closes the open round too, and
-answers the calls that never started as `Cancelled`.
+answers the calls that never started, or were waiting for approval, as
+`Cancelled`.
 
 If the first process stopped after the prompt was asked to wrap up, the
 record's `wrap_up` names the limit, and `continue_prompt` asks only for the
@@ -516,7 +519,8 @@ sink accepts the request before the service is asked, and the outcome before an
 allowed call runs. If the sink refuses either one, the prompt ends and the tool
 does not run. Show open approvals from these events: a request with no outcome
 for the same session and call is still waiting, or was open when the process
-stopped.
+stopped. With a `SessionLog`, a process that continues the prompt asks again, so
+a new request for the call replaces the open one.
 
 A `ToolApprovalService` receives the call's cancellation token as
 `request.cancellation()` and should return soon after it fires. Whatever it

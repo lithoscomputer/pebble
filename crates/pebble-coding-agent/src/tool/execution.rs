@@ -32,7 +32,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::error::ToolError;
-use super::permissions::{ApprovalLog, canonical_tool_name};
+use super::permissions::{ApprovalLog, ApprovalProgress, canonical_tool_name};
 use super::registry::{
     CodingEventEmitter, RegisteredTool, ToolContext, ToolEnvProvider, ToolRegistry,
 };
@@ -68,6 +68,8 @@ pub(crate) struct CodingToolService {
     /// provider, which is what makes a question tool report that it cannot
     /// ask.
     human_input:       Option<Arc<dyn HumanInputProvider>>,
+    /// Absent in a standalone runner, which has no round to recover.
+    approval_progress: Option<Arc<dyn ApprovalProgress>>,
     /// Strips secrets out of the process output a tool publishes and out of
     /// the message of every failed call, which can carry an OS error naming a
     /// path the model asked for.
@@ -93,6 +95,7 @@ impl CodingToolService {
             session_scope,
             tool_env_provider: None,
             human_input: None,
+            approval_progress: None,
             redactor,
         }
     }
@@ -108,6 +111,13 @@ impl CodingToolService {
     #[must_use]
     pub(crate) fn with_human_input(mut self, provider: Arc<dyn HumanInputProvider>) -> Self {
         self.human_input = Some(provider);
+        self
+    }
+
+    /// Sets what learns which calls wait for approval.
+    #[must_use]
+    pub(crate) fn with_approval_progress(mut self, progress: Arc<dyn ApprovalProgress>) -> Self {
+        self.approval_progress = Some(progress);
         self
     }
 
@@ -522,6 +532,7 @@ impl agent::ToolMiddleware for CodingToolService {
                 Some(call_id.clone()),
             ),
             Arc::clone(&self.redactor),
+            self.approval_progress.clone(),
         ));
         let outcome = next.run(request).await?;
         Ok(self.finish_terminal(&call_id, &tool_name, outcome))

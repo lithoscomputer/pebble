@@ -1,13 +1,17 @@
 //! Taking over an unfinished prompt from the session log, through the public
 //! API.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use lithos_llm::Client;
 use lithos_llm::types::{ContentPart, ToolCall, ToolChoice, ToolResult};
-use pebble_agent::{AgentError, PromptLimit, SessionId, SessionScope, ToolScheduling};
+use pebble_agent::{
+    AgentError, PromptLimit, SessionId, SessionScope, ToolCallRequest, ToolScheduling,
+    ToolSystemError,
+};
 use pebble_coding_agent::environment::Environment;
 use pebble_coding_agent::events::{
     CodingAgentEvent, CodingEvent, EventSink, EventSinkError, Usage,
@@ -16,10 +20,12 @@ use pebble_coding_agent::state::{
     InputContent, SessionCommit, SessionLog, SessionLogEntry, SessionRecord, StoredMessage,
 };
 use pebble_coding_agent::test_support::{
-    MockEnvironment, ScriptedCall, ScriptedCompletion, ScriptedProvider, client_from,
-    multi_tool_call_response, scripted_client, text_response, tool_call_response,
+    FixedPermission, MockEnvironment, ScriptedCall, ScriptedCompletion, ScriptedProvider,
+    client_from, multi_tool_call_response, scripted_client, text_response, tool_call_response,
 };
-use pebble_coding_agent::tools::RegisteredTool;
+use pebble_coding_agent::tools::{
+    ApprovalDecision, PermissionMiddleware, RegisteredTool, ToolApprovalService, ToolPermission,
+};
 use pebble_coding_agent::{
     CodingAgent, CodingAgentBuilder, CodingAgentOptions, CompactionOptions, Error, InterruptReason,
     ResumeMode, ShutdownReason,
@@ -163,6 +169,134 @@ async fn shut_down(mut agent: CodingAgent) {
         .shutdown(ShutdownReason::Completed)
         .await
         .expect("the agent shuts down");
+}
+
+/// Approves every call and counts how often it was asked.
+#[derive(Clone, Default)]
+struct Approver(Arc<AtomicUsize>);
+
+#[async_trait]
+impl ToolApprovalService for Approver {
+    async fn approve(
+        &self,
+        _request: &ToolCallRequest,
+    ) -> Result<ApprovalDecision, ToolSystemError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(ApprovalDecision::Allow)
+    }
+}
+
+impl Approver {
+    fn asked(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    /// Requires this approval for every call.
+    fn middleware(&self) -> Arc<PermissionMiddleware> {
+        Arc::new(
+            PermissionMiddleware::new(Arc::new(FixedPermission(ToolPermission::RequireApproval)))
+                .with_approval(Arc::new(self.clone())),
+        )
+    }
+}
+
+/// How often the two processes together published the start and the end of
+/// `call_1`.
+fn published(before: &[Happened], after: &[Happened]) -> (usize, usize) {
+    let count = |matcher: fn(&Happened) -> bool| {
+        before
+            .iter()
+            .chain(after)
+            .filter(|happened| matcher(happened))
+            .count()
+    };
+    (
+        count(|happened| matches!(happened, Happened::StartPublished(id) if id == "call_1")),
+        count(|happened| matches!(happened, Happened::EndPublished(id) if id == "call_1")),
+    )
+}
+
+/// Stops a process at every point of a call that needs approval.
+#[tokio::test]
+async fn a_takeover_asks_again_for_an_approval_that_was_open() {
+    let first = Timeline::default();
+    let (client, _) = scripted_client(vec![
+        ScriptedCall::response(tool_call_response("effect", "call_1", json!({}))),
+        ScriptedCall::response(text_response("done")),
+    ]);
+    let mut agent = CodingAgent::builder(client, environment())
+        .model("test/model")
+        .tools([first.effect_tool()])
+        .tool_middleware(Approver::default().middleware())
+        .session_log(Arc::new(first.clone()))
+        .event_sink(Arc::new(first.clone()))
+        .build()
+        .await
+        .expect("the agent builds");
+    let session_id = agent.session().session_id().clone();
+    agent
+        .prompt("go")
+        .await
+        .result
+        .expect("the prompt succeeds");
+    shut_down(agent).await;
+    let whole = first.all();
+
+    let mut was_open = 0;
+    for stop in 1..=whole.len() {
+        let held = &whole[..stop];
+        let record = SessionRecord::from_log(&session_id, entries(held))
+            .expect("the log opened the session");
+        let Some(progress) = record.round_progress.clone() else {
+            continue;
+        };
+        let is_open = progress.awaiting_approval == ["call_1"];
+        for new_input in [false, true] {
+            let second = Timeline::default();
+            let approver = Approver::default();
+            let (client, _) =
+                scripted_client(vec![ScriptedCall::response(text_response("taken over"))]);
+            let mut successor = resume(client, record.clone())
+                .tools([second.effect_tool()])
+                .tool_middleware(approver.middleware())
+                .session_log(Arc::new(second.clone()))
+                .event_sink(Arc::new(second.clone()))
+                .build()
+                .await
+                .expect("the record resumes");
+            let report = if new_input {
+                successor.prompt("never mind").await
+            } else {
+                successor.continue_prompt().await
+            };
+            report.result.expect("the prompt succeeds");
+            let after = second.all();
+
+            let total = effects(held, "call_1") + effects(&after, "call_1");
+            assert!(total <= 1, "repeated when stopped at {stop}");
+            let (starts, ends) = published(held, &after);
+            assert!(
+                starts <= 1 && starts <= ends,
+                "stopped at {stop}, new input: {new_input}: {starts} starts, {ends} ends"
+            );
+            if is_open {
+                let runs = usize::from(!new_input);
+                assert_eq!((approver.asked(), total), (runs, runs));
+                assert_eq!((starts, ends), (1, 1));
+                let answers = results(&successor.to_record());
+                assert_eq!(
+                    answers[0].1,
+                    if new_input {
+                        "Cancelled"
+                    } else {
+                        "call_1 done"
+                    }
+                );
+            }
+        }
+        was_open += usize::from(is_open);
+    }
+    assert!(was_open > 0, "a stop found the approval open");
 }
 
 /// Stops a process at every point of a two-call round and lets another take

@@ -1902,17 +1902,31 @@ impl Agent {
 
     /// Settles a call that must not start: one a previous process already
     /// started, or one that finds its round cancelled. The latter publishes
-    /// nothing, because there was no execution to report.
+    /// nothing, because there was no execution to report, unless a previous
+    /// process published its start.
     fn answer_without_running(
         &self,
         call: &ToolCall,
         cancel: &CancellationToken,
     ) -> Option<ExecutedCall> {
         self.answer_from_progress(call).or_else(|| {
-            cancel
-                .is_cancelled()
-                .then(|| ExecutedCall::completed(cancelled_tool_result(call)))
+            cancel.is_cancelled().then(|| {
+                if self.is_awaiting_approval(call) {
+                    let outcome = ToolOutcome::failure(ToolErrorKind::Cancelled, CANCELLED);
+                    self.complete_tool(call, outcome, None)
+                } else {
+                    ExecutedCall::completed(cancelled_tool_result(call))
+                }
+            })
         })
+    }
+
+    /// Whether a previous process stopped while `call` waited for approval.
+    /// Its start was published, although its tool did not run.
+    fn is_awaiting_approval(&self, call: &ToolCall) -> bool {
+        self.round_progress
+            .as_ref()
+            .is_some_and(|progress| progress.is_awaiting_approval(&call.id))
     }
 
     /// Settles a call that a previous process already started, without running
@@ -1956,7 +1970,9 @@ impl Agent {
         if let Some(projection) = &self.conversation {
             projection.tool_call_started(call);
         }
-        self.emit(AgentEvent::ToolStarted { call: call.clone() });
+        if !self.is_awaiting_approval(call) {
+            self.emit(AgentEvent::ToolStarted { call: call.clone() });
+        }
     }
 
     fn complete_tool(
@@ -2639,9 +2655,10 @@ mod tests {
         let calls = ["done", "lost", "unstarted"]
             .map(|id| ContentPart::ToolCall(ToolCall::function(id, "inspect", json!({}))));
         let progress = RoundProgress {
-            started: vec!["done".to_owned(), "lost".to_owned()],
-            pending: Vec::new(),
-            results: vec![ToolResult {
+            started:           vec!["done".to_owned(), "lost".to_owned()],
+            pending:           Vec::new(),
+            awaiting_approval: Vec::new(),
+            results:           vec![ToolResult {
                 tool_call_id: "done".to_owned(),
                 name:         Some("inspect".to_owned()),
                 content:      vec![ContentPart::Text {
