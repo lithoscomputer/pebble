@@ -12,7 +12,7 @@
 //! [`CodingAgentBuilder::session_log`](crate::CodingAgentBuilder::session_log)
 //! and rebuilds the record with [`SessionRecord::from_log`].
 
-pub use pebble_agent::RoundProgress;
+pub use pebble_agent::{PromptProgress, RoundProgress};
 
 pub use crate::history::History;
 pub use crate::record::{SESSION_RECORD_FORMAT_VERSION, SessionRecord, StoredMessage};

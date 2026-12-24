@@ -1,6 +1,6 @@
 //! Explicit projection of committed conversation changes.
 
-use lithos_llm::types::{Message, Response, ToolCall, ToolResult};
+use lithos_llm::types::{ContentPart, Message, Response, ToolCall, ToolResult};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -87,6 +87,48 @@ impl RoundProgress {
     /// has no result.
     pub(crate) fn is_unstarted(&self, call_id: &str) -> bool {
         self.result(call_id).is_none() && !self.has_started(call_id) && !self.is_pending(call_id)
+    }
+}
+
+/// What one prompt has used so far, which [`AgentConfig::max_turns`] and
+/// [`AgentConfig::max_tool_rounds`] limit.
+///
+/// An embedding layer that stores a conversation keeps this beside it, so
+/// another process can continue the prompt with what is left of its limits,
+/// through [`AgentBuilder::prompt_progress`]. A prompt that returned says what
+/// it used in [`PromptOutcome::progress`]. To know it at any point, start from
+/// the default at each prompt and [add each response](Self::add_response) when
+/// [`assistant_message_committed`] reports it.
+///
+/// [`AgentConfig::max_turns`]: crate::AgentConfig::max_turns
+/// [`AgentConfig::max_tool_rounds`]: crate::AgentConfig::max_tool_rounds
+/// [`AgentBuilder::prompt_progress`]: crate::AgentBuilder::prompt_progress
+/// [`PromptOutcome::progress`]: crate::PromptOutcome::progress
+/// [`assistant_message_committed`]: ConversationProjection::assistant_message_committed
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct PromptProgress {
+    /// The model turns taken.
+    pub turns:       usize,
+    /// The tool calls the model made.
+    pub tool_calls:  usize,
+    /// The tool rounds opened, the one under way included.
+    pub tool_rounds: usize,
+}
+
+impl PromptProgress {
+    /// Counts one committed model response, and the tool round it opens if it
+    /// asks for tools.
+    pub fn add_response(&mut self, response: &Response) {
+        let calls = response
+            .content
+            .iter()
+            .filter(|part| matches!(part, ContentPart::ToolCall(_)))
+            .count();
+        self.turns += 1;
+        self.tool_calls += calls;
+        self.tool_rounds += usize::from(calls > 0);
     }
 }
 

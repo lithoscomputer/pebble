@@ -914,6 +914,32 @@ async fn a_wrap_up_that_fails_is_asked_again_on_the_next_route() {
     );
 }
 
+/// The first route runs one of its two rounds. The next still has two.
+#[tokio::test]
+async fn a_new_route_has_the_whole_round_budget() {
+    let (client, provider) = client_from(ScriptedProvider::new(vec![
+        ScriptedCall::response(tool_call_response("missing", "call_1", json!({}))),
+        credentials_rejected(),
+        ScriptedCall::response(tool_call_response("missing", "call_2", json!({}))),
+        ScriptedCall::response(tool_call_response("missing", "call_3", json!({}))),
+        ScriptedCall::response(text_response("wrapped up")),
+    ]));
+    let mut agent = CodingAgent::builder(client, Arc::new(MockEnvironment::linux()))
+        .model(PRIMARY)
+        .options(CodingAgentOptions::default().with_max_tool_rounds(2))
+        .fallback_routes([FallbackRoute::new(FALLBACK)])
+        .build()
+        .await
+        .expect("the coding agent builds");
+
+    let report = agent.prompt("work").await;
+
+    assert_eq!(report.limit, Some(PromptLimit::ToolRounds { max: 2 }));
+    assert_eq!(report.route, FALLBACK);
+    assert!(report.result.is_ok());
+    assert_eq!(provider.call_count(), 5);
+}
+
 /// The first route takes 40 of its 50 seconds, and so does the next.
 #[tokio::test(start_paused = true)]
 async fn a_new_route_has_the_whole_time_budget() {
