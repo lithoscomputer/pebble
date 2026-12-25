@@ -589,10 +589,11 @@ impl AgentControlHandle {
     /// Ends the running prompt with a wrap-up answer because it reached
     /// `limit`.
     ///
-    /// The current round is cancelled, a parked prompt resumes, and the next
-    /// model request is the prompt's last: it rules out tool calls, and its
-    /// answer completes the prompt. A prompt that already has its answer ends
-    /// with that one. A prompt that has already reached a limit is left alone.
+    /// The current round is cancelled, and the next model request is the
+    /// prompt's last: it rules out tool calls, and its answer completes the
+    /// prompt. A parked prompt makes that request only once it is steered. A
+    /// prompt that already has its answer ends with that one. A prompt that has
+    /// already reached a limit is left alone.
     ///
     /// Returns whether a prompt was running.
     pub fn wrap_up(&self, limit: PromptLimit) -> bool {
@@ -606,7 +607,6 @@ impl AgentControlHandle {
         }
         if state.limit.is_none() {
             state.limit = Some(limit);
-            state.paused = false;
             state.round_cancel.cancel();
         }
         drop(state);

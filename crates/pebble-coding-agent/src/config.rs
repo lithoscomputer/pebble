@@ -448,7 +448,9 @@ impl CodingAgentOptions {
     /// shared by every fallback route it is asked on; a prompt that has no
     /// answer by then ends with
     /// [`InterruptReason::WallClockTimeout`](crate::InterruptReason::WallClockTimeout).
-    /// The agent stays open; the next prompt gets a fresh budget.
+    /// The time a prompt is parked, after an interrupt and until it is steered,
+    /// does not count. The agent stays open; the next prompt gets a fresh
+    /// budget.
     #[must_use]
     pub const fn with_wall_clock_timeout(mut self, timeout: Duration) -> Self {
         self.wall_clock_timeout = Some(timeout);

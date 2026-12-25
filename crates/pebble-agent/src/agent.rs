@@ -1096,8 +1096,13 @@ impl Agent {
 
                 // A controller may steer only once it hears of the interrupt.
                 self.emit_pending_interrupts();
-                if !self.control.wait_until_resumed(prompt_cancel).await {
-                    return Err(AgentError::Aborted);
+                while self.control.is_paused() {
+                    self.emit(AgentEvent::PromptParked);
+                    let resumed = self.control.wait_until_resumed(prompt_cancel).await;
+                    self.emit(AgentEvent::PromptResumed);
+                    if !resumed {
+                        return Err(AgentError::Aborted);
+                    }
                 }
                 self.emit_pending_interrupts();
 
@@ -3195,25 +3200,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn running_out_of_time_releases_a_parked_prompt() {
+    async fn a_limit_leaves_a_parked_prompt_stopped_until_it_is_steered() {
         let (mut agent, reached, _release) = parking_agent();
         let control = agent.control_handle();
         let mut events = agent.subscribe();
+        let mut published = agent.subscribe();
         let controller = tokio::spawn(async move {
             reached.notified().await;
             assert!(control.interrupt());
-            while !matches!(events.recv().await, Ok(AgentEvent::ToolCompleted { .. })) {}
-            assert!(control.is_paused());
+            while !matches!(events.recv().await, Ok(AgentEvent::PromptParked)) {}
             assert!(control.wrap_up(PromptLimit::WallClock));
+            assert!(
+                timeout(Duration::from_millis(50), events.recv())
+                    .await
+                    .is_err(),
+                "nothing happens until the person says more"
+            );
+            assert!(control.is_paused());
+            assert!(control.steer("be brief"));
         });
 
         let outcome = timeout(PATIENCE, agent.prompt("start"))
             .await
-            .expect("the prompt does not stay parked")
+            .expect("the steer releases the prompt")
             .expect("the wrap-up answers");
         controller.await.expect("the controller finishes");
 
         assert_eq!(outcome.limit(), Some(PromptLimit::WallClock));
+        let published = drained(&mut published);
+        let resumed = position(&published, |event| {
+            matches!(event, AgentEvent::PromptResumed)
+        });
+        assert!(resumed.is_some());
+        assert!(
+            resumed
+                < position(&published, |event| matches!(
+                    event,
+                    AgentEvent::LimitReached { .. }
+                ))
+        );
+        let texts: Vec<_> = agent.messages().iter().map(message_text_content).collect();
+        assert_eq!(texts[3], "be brief");
     }
 
     /// The model has answered and nothing new arrived, so asking it again would
