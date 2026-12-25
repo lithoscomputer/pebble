@@ -26,16 +26,25 @@ pub enum PromptLimit {
     WallClock,
     /// The model's answers kept stopping at its output limit.
     OutputTokens,
+    /// The prompt has spent what it may spend. Pebble counts no money: the
+    /// application decides when, and reports it with
+    /// [`AgentControlHandle::wrap_up`](crate::AgentControlHandle::wrap_up).
+    Budget,
 }
 
 impl PromptLimit {
     /// The user turn that asks the model for its wrap-up answer.
     ///
     /// Model-visible API: the model reads it, and it stays in the conversation.
-    pub(crate) fn wrap_up_message(self) -> String {
+    /// An application that stores the conversation itself can store the same
+    /// words.
+    #[must_use]
+    pub fn wrap_up_message(self) -> String {
         let length = match self {
             Self::OutputTokens => " Keep it short enough to fit in one answer.",
-            Self::ModelTurns { .. } | Self::ToolRounds { .. } | Self::WallClock => "",
+            Self::ModelTurns { .. } | Self::ToolRounds { .. } | Self::WallClock | Self::Budget => {
+                ""
+            }
         };
         format!(
             "You have reached the {self} for this prompt, so you cannot call any more tools. \
@@ -52,6 +61,7 @@ impl fmt::Display for PromptLimit {
             Self::ToolRounds { max } => write!(formatter, "limit of {max} tool rounds"),
             Self::WallClock => formatter.write_str("time limit"),
             Self::OutputTokens => formatter.write_str("output limit"),
+            Self::Budget => formatter.write_str("spending limit"),
         }
     }
 }
