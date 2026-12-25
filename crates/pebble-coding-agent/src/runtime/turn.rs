@@ -1,5 +1,6 @@
 //! The coding layer that projects Pebble's durable behavior onto `Agent`.
 
+use std::mem;
 use std::result::Result as StdResult;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
@@ -18,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use super::control::{actor_from_attribution, input_message, input_source_from_attribution};
 use super::retry::RetryEventBridge;
 use super::{CodingRuntime, PromptResources, PromptTotals, SessionModel, StateMachine};
-use crate::coding_agent::{CodingInput, millis};
+use crate::coding_agent::CodingInput;
 use crate::compaction::{
     CompactionControl, CompactionOutcome, CompactionReason, CompactionRequest, CompactionResult,
     check_context_usage, compact_context,
@@ -34,11 +35,11 @@ use crate::history::History;
 use crate::loop_detection::detect_loop;
 use crate::policy::{CompactionPolicy, ContextPolicy, ContextPreparation};
 use crate::profile::ModelFacts;
-use crate::session_log::SessionCommit;
+use crate::session_log::{PromptUse, SessionCommit};
 use crate::skills::{ExpandedInput, SkillExpansion, expand_skill};
 use crate::subagent::SubagentSupervisor;
 use crate::task_reminder::maybe_task_reminder;
-use crate::tool::{CodingToolService, NativeTool, canonical_tool_name};
+use crate::tool::{ApprovalProgress, CodingToolService, NativeTool, canonical_tool_name};
 use crate::types::{
     CodingAgentState, CodingEvent, ContextWindowSnapshot, ContextWindowStaleness, InputContent,
     InputSource, LlmOutputKind, LlmRetryPhase, Message, SkillActivationSource, Usage,
@@ -64,7 +65,7 @@ const OUTPUT_LIMIT_CONTINUATION: &str = "Your previous answer stopped at the out
 ///
 /// The limit is the model's own maximum unless the application lowered it, so
 /// a second request would spend the whole budget to reach the same place.
-const MAX_OUTPUT_LIMIT_CONTINUATIONS: u32 = 1;
+const MAX_OUTPUT_LIMIT_CONTINUATIONS: usize = 1;
 
 /// The `kind` of the warning that reports an answer cut at the output limit.
 const OUTPUT_LIMIT_WARNING: &str = "output_limit";
@@ -126,19 +127,14 @@ pub(super) struct ConversationState {
     inference_start: Option<Instant>,
     tool_start: Option<Instant>,
     boundary_error: Option<Error>,
-    /// How many times this prompt has asked the model to continue an answer
-    /// that stopped at the output limit.
-    output_limit_continuations: u32,
-    /// The limit this prompt reached, once it is wrapping up.
-    pub(super) limit: Option<agent::PromptLimit>,
-    /// How long this prompt ran before `running_since`.
-    time_used: Duration,
+    /// What this prompt has used. Its time is what it ran before
+    /// `running_since`.
+    pub(super) used: PromptUse,
     /// When this process started to run the prompt, while it does.
     running_since: Option<ClockInstant>,
-    /// The limit and the time used of an unfinished prompt that new input is to
-    /// replace. They stand until that input is committed, which it may never
-    /// be.
-    replacing: Option<(Option<agent::PromptLimit>, Duration)>,
+    /// What an unfinished prompt used that new input is to replace. It stands
+    /// until that input is committed, which it may never be.
+    replacing: Option<PromptUse>,
 }
 
 impl ConversationState {
@@ -168,26 +164,22 @@ impl ConversationState {
             inference_start: None,
             tool_start: None,
             boundary_error: None,
-            output_limit_continuations: 0,
-            limit: None,
-            time_used: Duration::ZERO,
+            used: PromptUse::default(),
             running_since: None,
             replacing: None,
         }
     }
 
     /// Resets prompt-local bookkeeping while retaining history and its
-    /// projection. A prompt that continues keeps the limit it reached and the
-    /// time it has used.
+    /// projection. A prompt that continues keeps the limit it reached and what
+    /// it has used of the others.
     pub(super) fn begin_prompt(&mut self, continues: bool) {
-        if let Some((limit, time_used)) = self.replacing.take() {
-            self.limit = limit;
-            self.time_used = time_used;
+        if let Some(replaced) = self.replacing.take() {
+            self.used = replaced;
         }
         if !continues || self.is_answered() {
-            self.replacing = (!self.is_answered()).then_some((self.limit, self.time_used));
-            self.limit = None;
-            self.time_used = Duration::ZERO;
+            let used = mem::take(&mut self.used);
+            self.replacing = (!self.is_answered()).then_some(used);
         }
         self.running_since = Some(ClockInstant::now());
         self.totals = PromptTotals::default();
@@ -197,7 +189,6 @@ impl ConversationState {
         self.inference_start = None;
         self.tool_start = None;
         self.boundary_error = None;
-        self.output_limit_continuations = 0;
     }
 
     fn begin_inference(&mut self, local: ContextWindowSnapshot) {
@@ -220,7 +211,7 @@ impl ConversationState {
     }
 
     pub(super) fn finish_prompt_timing(&mut self) {
-        self.time_used = self.time_used();
+        self.used.time_used = self.time_used();
         self.running_since = None;
         self.finish_inference();
         self.finish_tool_timing();
@@ -249,14 +240,6 @@ impl ConversationState {
     fn interrupt_round(&mut self) {
         self.finish_inference();
         self.pending_task_reminder = None;
-    }
-
-    fn continue_after_output_limit(&mut self) -> bool {
-        if self.output_limit_continuations >= MAX_OUTPUT_LIMIT_CONTINUATIONS {
-            return false;
-        }
-        self.output_limit_continuations += 1;
-        true
     }
 
     fn record_response_usage(&mut self, usage: Usage) -> Option<ContextWindowSnapshot> {
@@ -363,24 +346,22 @@ impl ConversationState {
             )
     }
 
-    /// The limit the prompt reached, while it still owes its wrap-up answer.
-    pub(super) fn wrap_up(&self) -> Option<agent::PromptLimit> {
-        let limit = self.replacing.map_or(self.limit, |(limit, _)| limit);
-        limit.filter(|_| !self.is_answered())
-    }
-
     /// How long the prompt has run, over every process that ran it.
     pub(super) fn time_used(&self) -> Duration {
         let running = self.running_since.map(|since| since.elapsed());
-        self.time_used.saturating_add(running.unwrap_or_default())
+        self.used
+            .time_used
+            .saturating_add(running.unwrap_or_default())
     }
 
-    /// How long the unfinished prompt has run, in the stored form.
-    pub(super) fn time_used_ms(&self) -> Option<u64> {
-        let time_used = self
-            .replacing
-            .map_or_else(|| self.time_used(), |(_, time_used)| time_used);
-        (!self.is_answered()).then(|| millis(time_used))
+    /// What the unfinished prompt has used, or `None` once it has its answer.
+    pub(super) fn unfinished(&self) -> Option<PromptUse> {
+        (!self.is_answered()).then(|| {
+            self.replacing.unwrap_or_else(|| PromptUse {
+                time_used: self.time_used(),
+                ..self.used
+            })
+        })
     }
 
     pub(super) fn replace_history(&mut self, history: History) {
@@ -396,22 +377,20 @@ impl ConversationState {
         &mut self,
         history: History,
         round_progress: Option<agent::RoundProgress>,
-        wrap_up: Option<agent::PromptLimit>,
-        time_used_ms: Option<u64>,
+        used: PromptUse,
     ) {
         self.history = history;
         self.round_progress = round_progress;
-        self.limit = wrap_up;
-        self.time_used = Duration::from_millis(time_used_ms.unwrap_or_default());
+        self.used = used;
         self.dirty_from = Some(0);
     }
 
-    fn start_call(&mut self, call: &ToolCall) {
+    fn start_call(&mut self, call_id: &str) {
         if let Some(progress) = &mut self.round_progress {
-            progress.started.push(call.id.clone());
+            progress.start(call_id);
         }
         self.log(|| SessionCommit::ToolStarted {
-            tool_call_id: call.id.clone(),
+            tool_call_id: call_id.to_owned(),
         });
     }
 
@@ -425,12 +404,17 @@ impl ConversationState {
     }
 
     fn log(&self, commit: impl FnOnce() -> SessionCommit) {
-        self.emitter.commit(
-            &self.session_id,
-            self.time_used_ms(),
-            self.wrap_up(),
-            commit,
-        );
+        self.emitter
+            .commit(&self.session_id, self.unfinished(), commit);
+    }
+
+    fn await_approval(&mut self, call_id: &str) {
+        if let Some(progress) = &mut self.round_progress {
+            progress.await_approval(call_id);
+        }
+        self.log(|| SessionCommit::ToolApprovalRequested {
+            tool_call_id: call_id.to_owned(),
+        });
     }
 
     fn acknowledge_projection(&mut self, messages: &[LlmMessage]) {
@@ -454,7 +438,8 @@ impl CodingAgentBridge {
             runtime.emitter.clone(),
             runtime.session_scope.clone(),
             Arc::clone(&runtime.redactor),
-        );
+        )
+        .with_approval_progress(runtime.conversation.clone());
         if let Some(provider) = runtime.tool_env_provider.as_ref() {
             tools = tools.with_tool_env_provider(Arc::clone(provider));
         }
@@ -492,27 +477,33 @@ impl CodingAgentBridge {
     /// The answer as far as it got is already committed, so the request is one
     /// more user turn on top of it. Every cut is reported as a warning; only
     /// the first [`MAX_OUTPUT_LIMIT_CONTINUATIONS`] in a prompt earn a
-    /// continuation, and after that the answer stands as it is.
-    fn continue_after_output_limit(&self) -> Option<agent::UserMessage> {
-        let continued = self
+    /// continuation, and after that the prompt wraps up.
+    fn after_output_limit(&self) -> agent::AfterAnswerAction {
+        // The cut being answered is counted already.
+        let cuts = self
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .continue_after_output_limit();
-        self.report_output_limit(continued);
-        continued.then(|| agent::UserMessage::text(OUTPUT_LIMIT_CONTINUATION))
+            .used
+            .progress
+            .cut_answers;
+        if cuts <= MAX_OUTPUT_LIMIT_CONTINUATIONS {
+            self.report_output_limit("asking it to continue", true);
+            agent::AfterAnswerAction::ContinueWith(agent::UserMessage::text(
+                OUTPUT_LIMIT_CONTINUATION,
+            ))
+        } else {
+            self.report_output_limit("asking for a short final answer", false);
+            agent::AfterAnswerAction::WrapUp(agent::PromptLimit::OutputTokens)
+        }
     }
 
-    /// Warns that the output limit cut an answer short, and whether the model
-    /// is asked to continue it.
-    fn report_output_limit(&self, continued: bool) {
+    /// Warns that the output limit cut an answer short, what follows, and
+    /// whether the model is asked to continue that answer.
+    fn report_output_limit(&self, what_follows: &str, continued: bool) {
         self.emit(CodingEvent::Warning {
             kind:    OUTPUT_LIMIT_WARNING.to_owned(),
-            message: if continued {
-                "The answer stopped at the model's output limit; asking it to continue".to_owned()
-            } else {
-                "The answer stopped at the model's output limit; leaving it as it stands".to_owned()
-            },
+            message: format!("The answer stopped at the model's output limit; {what_follows}"),
             details: serde_json::json!({
                 "max_output_tokens": max_output_tokens(&self.config, &self.model_context.facts),
                 "continued": continued,
@@ -533,6 +524,7 @@ impl CodingAgentBridge {
         self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .used
             .limit
     }
 
@@ -713,6 +705,7 @@ impl CodingAgentBridge {
         let usage = response.usage_with_cost();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let context_window = state.record_response_usage(usage);
+        state.used.progress.add_response(response);
         state.push_assistant(Message::Assistant {
             content: text.clone(),
             tool_calls: tool_calls.clone(),
@@ -859,11 +852,6 @@ impl agent::EventProjection for CodingAgentBridge {
                 });
             }
             agent::AgentEvent::ToolStarted { call } => {
-                self.state_machine.transition(CodingAgentState::Executing);
-                self.state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .begin_tools();
                 self.tools.emit_started(call);
             }
             agent::AgentEvent::ToolCompleted {
@@ -888,7 +876,7 @@ impl agent::EventProjection for CodingAgentBridge {
                 let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                 // Running out of time cuts the round short, like an interrupt.
                 state.interrupt_round();
-                state.limit = Some(*limit);
+                state.used.limit = Some(*limit);
                 drop(state);
                 self.emit(CodingEvent::LimitReached { limit: *limit });
             }
@@ -963,7 +951,7 @@ impl agent::AgentLifecycle for CodingAgentBridge {
     ) -> StdResult<agent::ConversationUpdate, agent::LifecycleError> {
         // No `after_answer` stage follows a wrap-up, so its cut is reported here.
         if self.limit().is_some() && response.finish_reason == FinishReason::Length {
-            self.report_output_limit(false);
+            self.report_output_limit("leaving it as it stands", false);
         }
         // Do not run tools until the response that requested them is durable.
         self.flush_events().await?;
@@ -1015,10 +1003,8 @@ impl agent::AgentLifecycle for CodingAgentBridge {
         response: &Response,
         cancel: &CancellationToken,
     ) -> StdResult<agent::AfterAnswerAction, agent::LifecycleError> {
-        if response.finish_reason == FinishReason::Length
-            && let Some(continuation) = self.continue_after_output_limit()
-        {
-            return Ok(agent::AfterAnswerAction::ContinueWith(continuation));
+        if response.finish_reason == FinishReason::Length {
+            return Ok(self.after_output_limit());
         }
         let Some(supervisor) = self.subagents.as_ref() else {
             return Ok(agent::AfterAnswerAction::Complete);
@@ -1028,6 +1014,20 @@ impl agent::AgentLifecycle for CodingAgentBridge {
             Ok(None) => Ok(agent::AfterAnswerAction::Complete),
             Err(error) => Err(self.record_boundary_error(error)),
         }
+    }
+}
+
+impl ApprovalProgress for Mutex<ConversationState> {
+    fn requested(&self, call_id: &str) {
+        self.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .await_approval(call_id);
+    }
+
+    fn decided(&self, call_id: &str) {
+        self.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .start_call(call_id);
     }
 }
 
@@ -1050,10 +1050,10 @@ impl agent::ConversationProjection for CodingAgentBridge {
     }
 
     fn tool_call_started(&self, call: &ToolCall) {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .start_call(call);
+        self.state_machine.transition(CodingAgentState::Executing);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.begin_tools();
+        state.start_call(&call.id);
     }
 
     fn tool_call_completed(&self, result: &ToolResult) {
@@ -1168,7 +1168,7 @@ impl CodingRuntime {
 
         // A prompt that continues after a limit has only its wrap-up answer left
         // to ask for.
-        let limit = self.conversation().limit;
+        let limit = self.conversation().used.limit;
         let result = match (message, limit) {
             (Some(message), _) => agent.prompt_with_cancellation(message, prompt_cancel).await,
             (None, Some(limit)) => {
@@ -1214,6 +1214,9 @@ impl CodingRuntime {
                     agent::PromptLimit::WallClock => {
                         Error::Interrupted(InterruptReason::WallClockTimeout)
                     }
+                    agent::PromptLimit::OutputTokens => {
+                        Error::Interrupted(InterruptReason::OutputLimit)
+                    }
                 };
                 self.check_pump().await?;
                 Err(error)
@@ -1236,11 +1239,12 @@ impl CodingRuntime {
             emitter:       self.emitter.clone(),
             session_id:    self.session_scope.session_id().clone(),
         };
-        let (messages, round_progress) = {
+        let (messages, round_progress, prompt_progress) = {
             let state = bridge.state.lock().unwrap_or_else(PoisonError::into_inner);
             (
                 state.history.to_llm_messages(),
                 state.round_progress.clone(),
+                state.unfinished().unwrap_or_default().progress,
             )
         };
         let config = agent::AgentConfig {
@@ -1258,6 +1262,7 @@ impl CodingRuntime {
                 .session(self.session_scope.clone())
                 .system_prompt(self.resources.system_prompt.clone())
                 .messages(messages)
+                .prompt_progress(prompt_progress)
                 .tool_service(bridge.tools.clone())
                 .tool_middleware(bridge.tools.clone())
                 .control_handle(self.agent_control.clone())

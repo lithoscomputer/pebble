@@ -17,6 +17,7 @@ mod runner;
 pub use self::error::ToolError;
 pub(crate) use self::execution::{CodingToolService, result_text};
 pub(crate) use self::native::{NativeTool, ToolVocabulary};
+pub(crate) use self::permissions::ApprovalProgress;
 pub use self::permissions::{
     ApprovalDecision, PermissionLevelPolicy, PermissionMiddleware, ToolApprovalService,
     ToolPermission, ToolPermissionPolicy, canonical_tool_name,

@@ -121,25 +121,34 @@ If the first process stopped in the middle of a tool round, `continue_prompt`
 finishes the round before it asks the model again. A call that completed keeps
 its result. A call that never started runs. A call that started without
 completing is not run again, and the model is told that its result was lost.
-The record's `round_progress` holds these facts, so an application that knows
+A call that was waiting for a tool approval has not run its tool, so it goes
+through the middleware again, which asks for the approval again. The record's
+`round_progress` holds these facts, so an application that knows
 what became of a call can add its result there, or drop the call from `started`
 to have it run, before it resumes. `prompt` closes the open round too, and
-answers the calls that never started as `Cancelled`.
+answers the calls that never started, or were waiting for approval, as
+`Cancelled`.
 
 If the first process stopped after the prompt was asked to wrap up, the
 record's `wrap_up` names the limit, and `continue_prompt` asks only for the
 wrap-up answer, with tool calls ruled out. A call that never started is
-answered as `Cancelled`. A prompt that had not been asked to wrap up starts its
-count of model turns and tool rounds over.
+answered as `Cancelled`.
 
-Time does not start over. Under a wall-clock timeout, the prompt has the time it
-had left, and so does a wrap-up. The time between the two processes does not
-count. The record's `time_used_ms` holds what counts, measured up to the last
-log entry. Entries are written when a turn is committed and when a tool call
-starts or completes, so what is missing is the wait that was cut short, such as
-one model response with its retries, or one tool call. The next process gets
-that time again. An application that wants to count it adds it to `time_used_ms`
-before it resumes. When the time for the wrap-up is used up too,
+Limits do not start over, whether the prompt continues in this process or
+another. A prompt that was not wrapping up has the model turns and tool rounds
+it had left. With none left, it is asked to wrap up. The record's
+`prompt_progress` holds the counts. A round counts from the moment the model
+asks for it, so finishing an open round does not count it again. An answer cut at
+the output limit counts too, so the one continuation it earns is not offered again.
+
+Under a wall-clock timeout, the prompt has the time it had left, and so does a
+wrap-up. The time between the two processes does not count. The record's
+`time_used_ms` holds what counts, measured up to the last log entry. Entries are
+written when a turn is committed and when a tool call starts or completes, so
+what is missing is the wait that was cut short, such as one model response with
+its retries, or one tool call. The next process gets that time again. An
+application that wants to count it adds it to `time_used_ms` before it
+resumes. When the time for the wrap-up is used up too,
 `continue_prompt` fails with
 `Error::Interrupted(InterruptReason::WallClockTimeout)`.
 
@@ -338,9 +347,10 @@ ownership and do not have to match.
 An answer that stops at the model's output limit is not replayed: the same
 request would stop at the same place. Pebble keeps the answer as far as it got,
 emits an `output_limit` warning, and asks the model once, in a user turn the
-event stream attributes to the agent, to continue from where it stopped. A
-second cut in the same prompt is reported and left as it stands, and so is a cut
-in a wrap-up answer. A tool call
+event stream attributes to the agent, to continue from where it stopped. After a
+second cut in the same prompt, the prompt [wraps up](#prompt-budgets) with
+`PromptLimit::OutputTokens`, and the model is asked for a short final answer. A
+cut in a wrap-up answer is reported and left as it stands. A tool call
 the limit cut short never reaches pebble: `lithos-llm` drops it and reports a
 `truncated_tool_call` warning, which pebble passes on as a `Warning` event.
 
@@ -351,7 +361,8 @@ prompt may run, where a round is one model turn that asks for tools plus the
 execution of those calls. `with_max_turns` bounds model responses instead, and
 `with_wall_clock_timeout` bounds time. None is set by default. They count
 different things and may be set together; the first one reached applies. The next
-prompt gets fresh budgets.
+prompt gets fresh budgets. `continue_prompt` goes on with what the unfinished
+prompt has left.
 
 A prompt that reaches one of them wraps up. The stream carries a `LimitReached`
 event, a user turn it attributes to the agent tells the model why, and the model
@@ -375,7 +386,8 @@ The prompt fails when the wrap-up produces no answer, which includes a response
 without text. A model that asks for tools anyway, which some providers cannot
 prevent, has those calls recorded as `Cancelled` without running. The error
 names the limit: `Error::ToolRoundsExhausted`,
-`Error::Interrupted(InterruptReason::TurnLimit)`, or
+`Error::Interrupted(InterruptReason::TurnLimit)`,
+`Error::Interrupted(InterruptReason::OutputLimit)`, or
 `Error::Interrupted(InterruptReason::WallClockTimeout)`, which is also how a
 wrap-up that takes too long ends. The agent stays open either way. If the
 wrap-up request itself failed, `continue_prompt` asks for the answer again, in
@@ -520,7 +532,9 @@ sink accepts the request before the service is asked, and the outcome before an
 allowed call runs. If the sink refuses either one, the prompt ends and the tool
 does not run. Show open approvals from these events: a request with no outcome
 for the same session and call is still waiting, or was open when the process
-stopped.
+stopped. With a `SessionLog`, a process that continues the prompt asks again, so
+a new request for the call replaces the open one. Build that process with the same
+`PermissionMiddleware`: without it, nothing asks, and the call runs.
 
 A `ToolApprovalService` receives the call's cancellation token as
 `request.cancellation()` and should return soon after it fires. Whatever it
@@ -659,6 +673,10 @@ take hours to answer. The prompt does not have to wait. A `ToolService` or a
 calls of the round finish, and `prompt` returns with the call in
 `PromptOutcome::pending_calls`. The process can then end.
 
+A tool with `ToolScheduling::Sequential` never runs ahead of a pending call, and
+no later call runs ahead of a pending `Sequential` one. Such a call is refused,
+and the model can ask for it again once it has the pending result.
+
 The messages show which calls are pending, so an agent built later from the
 same messages continues the prompt with the answers:
 
@@ -713,11 +731,14 @@ that its result was lost. A pending call stays pending, and `continue_prompt`
 returns with it without asking the model. `resume_prompt` recovers the round the
 same way before it takes the answers.
 
-Limits cover the whole prompt, across every resume on the same agent. A new
-agent does not know what the prompt has used. An application that sets
-`AgentConfig::max_tool_rounds` or `AgentConfig::max_turns` stores
-`PromptOutcome::tool_round_count` and `turn_count`, and gives the next agent
-what is left.
+Limits cover the whole prompt, each time it is resumed or continued on the same
+agent. A new agent does not know what the prompt has used. An application that
+sets `AgentConfig::max_tool_rounds` or `AgentConfig::max_turns` stores
+`PromptOutcome::progress` and passes it to `AgentBuilder::prompt_progress`, with
+the limits unchanged. One that also recovers from a process that died keeps a
+`PromptProgress` itself: it starts from the default at each prompt, and calls
+`add_response` from the `assistant_message_committed` callback of its
+`ConversationProjection`.
 
 A time limit covers only the time the prompt runs, so the time a person takes to
 answer does not use it up. `Agent` has no clock of its own. An application that
@@ -783,8 +804,10 @@ Warm exports preserve the same scope. The optional `round_progress` appears only
 in a record that stops in the middle of a tool round. A build from before it
 ignores the member and cannot continue such a record. The optional `wrap_up`
 appears only when the last prompt still owes its wrap-up answer, and
-`time_used_ms` only when the last prompt is unfinished. A build from before them
-ignores both, and continues the prompt with tools and its full time.
+`time_used_ms` and `prompt_progress` only when the last prompt is unfinished. A
+build from before one of them ignores it: it continues the prompt with tools,
+its full time, or its full count of model turns and tool rounds. A record from
+before `prompt_progress` starts the counts from zero.
 
 `pebble_coding_agent::state::SessionLogEntry` is public API as well, and
 evolves the way events do.

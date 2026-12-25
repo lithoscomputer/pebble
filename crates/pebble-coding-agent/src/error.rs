@@ -36,6 +36,9 @@ pub enum InterruptReason {
     /// [`max_turns`](crate::CodingAgentOptions::with_max_turns) allowed it, and
     /// the model gave no wrap-up answer.
     TurnLimit,
+    /// The model's answers kept stopping at its output limit, and it gave no
+    /// wrap-up answer.
+    OutputLimit,
 }
 
 impl InterruptReason {
@@ -46,6 +49,7 @@ impl InterruptReason {
             Self::WallClockTimeout => "wall clock timeout",
             Self::Cancelled => "cancelled",
             Self::TurnLimit => "turn limit reached",
+            Self::OutputLimit => "output limit reached",
         }
     }
 }

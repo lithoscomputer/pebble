@@ -51,6 +51,18 @@ style-guide defaults.
 - Use `mise run check:nightly` for the extended verification gate.
 - Use `mise run fmt` to format Rust with the pinned nightly formatter.
 
+## Delivering work
+
+- Commit on `main` and push to `origin/main`. Use a feature branch or pull
+  request only when the user asks for one.
+- Finishing a task is the go-ahead to push. When the change is done and
+  `mise run check` passes, rebase onto `origin/main` and push without asking.
+  If the check cannot run, say why and ask before you push.
+- `lithoscomputer/pebble` is public, so a push publishes the change. Never push
+  anything taken from a private repository unless Chad Fowler has approved it.
+- After the push, wait for the Routine workflow to pass, then archive the
+  thread as your last step, unless something still waits on a person.
+
 ## Safety
 
 - Never install packages less than 24 hours old.

@@ -37,14 +37,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
-use pebble_agent::PromptLimit;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use crate::SessionId;
+use crate::coding_agent::millis;
 use crate::error::{Error, Result};
-use crate::session_log::{SessionCommit, SessionLog, SessionLogEntry};
+use crate::session_log::{PromptUse, SessionCommit, SessionLog, SessionLogEntry};
 use crate::types::{CodingAgentEvent, CodingEvent};
 
 /// The broadcast capacity a pipeline uses when the caller names none.
@@ -439,32 +439,33 @@ impl Emitter {
     }
 
     /// Queues one conversation commit for the [`SessionLog`], in order with
-    /// the events around it.
+    /// the events around it. `unfinished` is what the prompt under way has
+    /// used, if it has no answer yet.
     ///
     /// `commit` can copy a whole conversation, so it runs only when there is a
     /// log.
     pub(crate) fn commit(
         &self,
         session_id: &SessionId,
-        time_used_ms: Option<u64>,
-        wrap_up: Option<PromptLimit>,
+        unfinished: Option<PromptUse>,
         commit: impl FnOnce() -> SessionCommit,
     ) {
         if !self.logs_commits {
             return;
         }
         self.queue(Queued::Commit(Box::new(SessionLogEntry {
-            stream_id: self
+            stream_id:       self
                 .stream_id
                 .as_deref()
                 .unwrap_or(session_id.as_str())
                 .to_owned(),
-            session_id: session_id.clone(),
-            event_seq: 0,
-            timestamp: SystemTime::now(),
-            time_used_ms,
-            wrap_up,
-            commit: commit(),
+            session_id:      session_id.clone(),
+            event_seq:       0,
+            timestamp:       SystemTime::now(),
+            time_used_ms:    unfinished.map(|used| millis(used.time_used)),
+            prompt_progress: unfinished.map(|used| used.progress),
+            wrap_up:         unfinished.and_then(|used| used.limit),
+            commit:          commit(),
         })));
     }
 

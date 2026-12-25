@@ -70,9 +70,9 @@ pub enum ToolScheduling {
     Concurrent,
     /// The entire round runs in model order when it contains this tool.
     ///
-    /// A call that is left [pending](ToolOutcome::Pending) does not hold back
-    /// the calls after it. A tool whose peers must not run before its answer
-    /// is an [`ExclusiveRound`](Self::ExclusiveRound) tool.
+    /// This call is refused when an earlier one is left
+    /// [pending](ToolOutcome::Pending), and every later call is refused when
+    /// this one is.
     Sequential,
     /// The call must be the only call executed from its round.
     ExclusiveRound,

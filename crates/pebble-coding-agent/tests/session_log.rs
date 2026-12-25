@@ -1,13 +1,19 @@
 //! Taking over an unfinished prompt from the session log, through the public
 //! API.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use lithos_llm::Client;
-use lithos_llm::types::{ContentPart, ToolCall, ToolChoice, ToolResult};
-use pebble_agent::{AgentError, PromptLimit, SessionId, SessionScope, ToolScheduling};
+use lithos_llm::types::{
+    ContentPart, ErrorKind as LlmErrorKind, FinishReason, ToolCall, ToolChoice, ToolResult,
+};
+use pebble_agent::{
+    AgentError, PromptLimit, SessionId, SessionScope, ToolCallRequest, ToolScheduling,
+    ToolSystemError,
+};
 use pebble_coding_agent::environment::Environment;
 use pebble_coding_agent::events::{
     CodingAgentEvent, CodingEvent, EventSink, EventSinkError, Usage,
@@ -16,10 +22,13 @@ use pebble_coding_agent::state::{
     InputContent, SessionCommit, SessionLog, SessionLogEntry, SessionRecord, StoredMessage,
 };
 use pebble_coding_agent::test_support::{
-    MockEnvironment, ScriptedCall, ScriptedCompletion, ScriptedProvider, client_from,
-    multi_tool_call_response, scripted_client, text_response, tool_call_response,
+    FixedPermission, MockEnvironment, ScriptedCall, ScriptedCompletion, ScriptedFailure,
+    ScriptedProvider, client_from, multi_tool_call_response, scripted_client, text_response,
+    tool_call_response, with_finish_reason,
 };
-use pebble_coding_agent::tools::RegisteredTool;
+use pebble_coding_agent::tools::{
+    ApprovalDecision, PermissionMiddleware, RegisteredTool, ToolApprovalService, ToolPermission,
+};
 use pebble_coding_agent::{
     CodingAgent, CodingAgentBuilder, CodingAgentOptions, CompactionOptions, Error, InterruptReason,
     ResumeMode, ShutdownReason,
@@ -43,6 +52,8 @@ enum Happened {
     StartPublished(String),
     /// The event sink took the named call's completion.
     EndPublished(String),
+    /// The event sink took the outcome of an approval.
+    DecisionPublished,
 }
 
 /// A log, an event sink and the tool effects around them, on one timeline.
@@ -99,6 +110,9 @@ impl EventSink for Timeline {
             }
             CodingEvent::ToolCallCompleted { tool_call_id, .. } => {
                 self.push(Happened::EndPublished(tool_call_id.clone()));
+            }
+            CodingEvent::ToolApprovalResolved { .. } => {
+                self.push(Happened::DecisionPublished);
             }
             _ => {}
         }
@@ -158,11 +172,175 @@ fn resume(client: Client, record: SessionRecord) -> CodingAgentBuilder {
     CodingAgent::resume(client, environment(), record, ResumeMode::RecordedModel)
 }
 
+/// A session whose prompt was committed and never answered.
+fn unanswered(session_id: &str) -> SessionRecord {
+    let mut record = SessionRecord::new(SessionScope::root(SessionId::new(session_id)));
+    record.provider = Some("test".into());
+    record.model = Some("model".into());
+    record.messages = vec![StoredMessage::User {
+        content:   "go".into(),
+        timestamp: UNIX_EPOCH,
+    }];
+    record
+}
+
 async fn shut_down(mut agent: CodingAgent) {
     agent
         .shutdown(ShutdownReason::Completed)
         .await
         .expect("the agent shuts down");
+}
+
+/// Decides every call the same way and counts how often it was asked.
+#[derive(Clone)]
+struct Approver {
+    decision: ApprovalDecision,
+    asked:    Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl ToolApprovalService for Approver {
+    async fn approve(
+        &self,
+        _request: &ToolCallRequest,
+    ) -> Result<ApprovalDecision, ToolSystemError> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        Ok(self.decision.clone())
+    }
+}
+
+impl Approver {
+    fn new(decision: ApprovalDecision) -> Self {
+        Self {
+            decision,
+            asked: Arc::default(),
+        }
+    }
+
+    fn asked(&self) -> usize {
+        self.asked.load(Ordering::SeqCst)
+    }
+
+    /// Requires this approval for every call.
+    fn middleware(&self) -> Arc<PermissionMiddleware> {
+        Arc::new(
+            PermissionMiddleware::new(Arc::new(FixedPermission(ToolPermission::RequireApproval)))
+                .with_approval(Arc::new(self.clone())),
+        )
+    }
+}
+
+/// How often the two processes together published the start and the end of
+/// the named call.
+fn published(before: &[Happened], after: &[Happened], call_id: &str) -> (usize, usize) {
+    let (mut starts, mut ends) = (0, 0);
+    for happened in before.iter().chain(after) {
+        match happened {
+            Happened::StartPublished(id) if id == call_id => starts += 1,
+            Happened::EndPublished(id) if id == call_id => ends += 1,
+            _ => {}
+        }
+    }
+    (starts, ends)
+}
+
+/// Stops a process at every point of a call that needs approval. The person
+/// allows the call whenever the process that takes over asks.
+#[tokio::test]
+async fn a_takeover_asks_again_only_for_an_approval_that_was_open() {
+    for decision in [ApprovalDecision::Allow, ApprovalDecision::Deny {
+        reason: "no".into(),
+    }] {
+        take_over_around_an_approval(decision).await;
+    }
+}
+
+async fn take_over_around_an_approval(decision: ApprovalDecision) {
+    let first = Timeline::default();
+    let (client, _) = scripted_client(vec![
+        ScriptedCall::response(tool_call_response("effect", "call_1", json!({}))),
+        ScriptedCall::response(text_response("done")),
+    ]);
+    let mut agent = CodingAgent::builder(client, environment())
+        .model("test/model")
+        .tools([first.effect_tool()])
+        .tool_middleware(Approver::new(decision).middleware())
+        .session_log(Arc::new(first.clone()))
+        .event_sink(Arc::new(first.clone()))
+        .build()
+        .await
+        .expect("the agent builds");
+    let session_id = agent.session().session_id().clone();
+    agent
+        .prompt("go")
+        .await
+        .result
+        .expect("the prompt succeeds");
+    shut_down(agent).await;
+    let whole = first.all();
+
+    let mut was_open = 0;
+    for stop in 1..=whole.len() {
+        let held = &whole[..stop];
+        let record = SessionRecord::from_log(&session_id, entries(held))
+            .expect("the log opened the session");
+        let Some(progress) = record.round_progress.clone() else {
+            continue;
+        };
+        let is_open = progress.awaiting_approval == ["call_1"];
+        let was_decided = held
+            .iter()
+            .any(|happened| matches!(happened, Happened::DecisionPublished));
+        assert!(!(is_open && was_decided), "still open at {stop}");
+        for new_input in [false, true] {
+            let second = Timeline::default();
+            let approver = Approver::new(ApprovalDecision::Allow);
+            let (client, _) =
+                scripted_client(vec![ScriptedCall::response(text_response("taken over"))]);
+            let mut successor = resume(client, record.clone())
+                .tools([second.effect_tool()])
+                .tool_middleware(approver.middleware())
+                .session_log(Arc::new(second.clone()))
+                .event_sink(Arc::new(second.clone()))
+                .build()
+                .await
+                .expect("the record resumes");
+            let report = if new_input {
+                successor.prompt("never mind").await
+            } else {
+                successor.continue_prompt().await
+            };
+            report.result.expect("the prompt succeeds");
+            let after = second.all();
+
+            let total = effects(held, "call_1") + effects(&after, "call_1");
+            assert!(total <= 1, "repeated when stopped at {stop}");
+            let (starts, ends) = published(held, &after, "call_1");
+            assert!(
+                starts <= 1 && starts <= ends,
+                "stopped at {stop}, new input: {new_input}: {starts} starts, {ends} ends"
+            );
+            if was_decided {
+                assert_eq!((approver.asked(), effects(&after, "call_1")), (0, 0));
+            }
+            if is_open {
+                let runs = usize::from(!new_input);
+                assert_eq!((approver.asked(), total), (runs, runs));
+                assert_eq!((starts, ends), (1, 1));
+                let answers = results(&successor.to_record());
+                assert_eq!(
+                    answers[0].1,
+                    if new_input {
+                        "Cancelled"
+                    } else {
+                        "call_1 done"
+                    }
+                );
+            }
+        }
+        was_open += usize::from(is_open);
+    }
+    assert!(was_open > 0, "a stop found the approval open");
 }
 
 /// Stops a process at every point of a two-call round and lets another take
@@ -228,15 +406,9 @@ async fn a_takeover_at_any_point_finishes_the_prompt_and_repeats_no_effect() {
         for call_id in ["call_1", "call_2"] {
             let total = effects(held, call_id) + effects(&second.all(), call_id);
             assert!(total <= 1, "{call_id} repeated when stopped at {stop}");
-            let published: Vec<_> = held.iter().cloned().chain(second.all()).collect();
-            let start = published
-                .iter()
-                .any(|happened| matches!(happened, Happened::StartPublished(id) if id == call_id));
-            let end = published
-                .iter()
-                .any(|happened| matches!(happened, Happened::EndPublished(id) if id == call_id));
+            let (starts, ends) = published(held, &second.all(), call_id);
             assert!(
-                end || !start,
+                ends > 0 || starts == 0,
                 "{call_id} is still running to a view when stopped at {stop}"
             );
             if !was_asked {
@@ -450,20 +622,203 @@ async fn a_takeover_after_a_limit_asks_only_for_the_wrap_up() {
     assert_eq!(wrapping_up, 3);
 }
 
-/// The clock is paused, so the time a prompt takes is the time it is allowed.
-/// A time limit is 100 seconds here, and 60 more for the wrap-up.
-#[tokio::test(start_paused = true)]
-async fn a_takeover_has_the_time_the_prompt_had_left() {
-    let (session_id, whole) = log_of_a_missed_wrap_up().await;
-    let round_ended = whole
+/// The record a process leaves when it stops right after its first tool round.
+fn after_a_round(session_id: &SessionId, log: &[SessionLogEntry]) -> SessionRecord {
+    let round_ended = log
         .iter()
         .position(|entry| {
             matches!(&entry.commit, SessionCommit::Messages { messages, .. }
                 if matches!(messages.as_slice(), [StoredMessage::ToolResults { .. }]))
         })
         .expect("the round was logged");
-    let after_a_round = SessionRecord::from_log(&session_id, whole[..=round_ended].to_vec())
-        .expect("the log opened the session");
+    SessionRecord::from_log(session_id, log[..=round_ended].to_vec())
+        .expect("the log opened the session")
+}
+
+/// The model turns that ask for tools.
+fn rounds(record: &SessionRecord) -> usize {
+    record
+        .messages
+        .iter()
+        .filter(|message| {
+            matches!(message, StoredMessage::Assistant { tool_calls, .. } if !tool_calls.is_empty())
+        })
+        .count()
+}
+
+/// Continues `record` with a model that asks for a tool as long as it may.
+/// Checks that the prompt ran two rounds in all and then wrapped up, and
+/// returns the log of this process.
+async fn finish_two_rounds(
+    record: SessionRecord,
+    options: CodingAgentOptions,
+    limit: PromptLimit,
+) -> Vec<SessionLogEntry> {
+    let used = rounds(&record);
+    let mut script: Vec<_> = (used..2)
+        .map(|round| {
+            let id = format!("later_{round}");
+            ScriptedCall::response(tool_call_response("effect", &id, json!({})))
+        })
+        .collect();
+    script.push(ScriptedCall::response(text_response("wrapped up")));
+    let requests = script.len();
+    let timeline = Timeline::default();
+    let (client, provider) = scripted_client(script);
+    let mut agent = resume(client, record)
+        .options(options)
+        .tools([timeline.effect_tool()])
+        .session_log(Arc::new(timeline.clone()))
+        .build()
+        .await
+        .expect("the record resumes");
+
+    let report = agent.continue_prompt().await;
+
+    assert_eq!(report.limit, Some(limit), "{used} rounds were used");
+    assert_eq!(
+        report.result.expect("the wrap-up answers").text.as_deref(),
+        Some("wrapped up")
+    );
+    let choices: Vec<_> = provider
+        .requests()
+        .iter()
+        .map(|request| request.tool_choice().cloned())
+        .collect();
+    let mut expected = vec![Some(ToolChoice::Auto); requests - 1];
+    expected.push(Some(ToolChoice::None));
+    assert_eq!(choices, expected, "{used} rounds were used");
+    let record = agent.to_record();
+    assert_eq!(rounds(&record), 2);
+    assert_eq!(record.prompt_progress, None, "the answer is in");
+    shut_down(agent).await;
+    entries(&timeline.all())
+}
+
+/// Stops a process at every point, and the one that takes over from it too.
+#[tokio::test]
+async fn processes_that_keep_stopping_share_one_budget() {
+    for (options, limit) in [
+        (
+            CodingAgentOptions::default().with_max_tool_rounds(2),
+            PromptLimit::ToolRounds { max: 2 },
+        ),
+        (
+            CodingAgentOptions::default().with_max_turns(2),
+            PromptLimit::ModelTurns { max: 2 },
+        ),
+    ] {
+        let record = unanswered("ses_budget");
+        let session_id = record.scope.session_id().clone();
+
+        let first = finish_two_rounds(record, options.clone(), limit).await;
+        // The last entry is the answer.
+        for stop in 1..first.len() {
+            let record = SessionRecord::from_log(&session_id, first[..stop].to_vec())
+                .expect("the log opened the session");
+            let second = finish_two_rounds(record, options.clone(), limit).await;
+            for stop in 1..second.len() {
+                let record = SessionRecord::from_log(&session_id, second[..stop].to_vec())
+                    .expect("the successor opened the session again");
+                finish_two_rounds(record, options.clone(), limit).await;
+            }
+        }
+    }
+}
+
+/// Continuing after a failed model call goes on with the same budget, and new
+/// input starts another.
+#[tokio::test]
+async fn a_prompt_continued_in_the_same_process_keeps_its_budget() {
+    let ask = |id: &str| ScriptedCall::response(tool_call_response("effect", id, json!({})));
+    let timeline = Timeline::default();
+    let (client, provider) = scripted_client(vec![
+        ask("call_1"),
+        ScriptedCall::Failure(ScriptedFailure::terminal(
+            LlmErrorKind::InvalidRequest,
+            "refused",
+        )),
+        ask("call_2"),
+        ScriptedCall::response(text_response("wrapped up")),
+        ask("call_3"),
+        ScriptedCall::response(text_response("done")),
+    ]);
+    let mut agent = CodingAgent::builder(client, environment())
+        .model("test/model")
+        .options(CodingAgentOptions::default().with_max_tool_rounds(2))
+        .tools([timeline.effect_tool()])
+        .build()
+        .await
+        .expect("the agent builds");
+    assert!(agent.prompt("go").await.result.is_err());
+
+    let report = agent.continue_prompt().await;
+    assert_eq!(report.limit, Some(PromptLimit::ToolRounds { max: 2 }));
+    assert!(report.result.is_ok());
+
+    let report = agent.prompt("go on").await;
+    assert_eq!(report.limit, None);
+    assert_eq!(
+        report.result.expect("the model answers").text.as_deref(),
+        Some("done")
+    );
+    assert_eq!(provider.call_count(), 6);
+    shut_down(agent).await;
+}
+
+/// A cut answer earns one continuation in a prompt, however many processes run
+/// it and however often the request after it fails.
+#[tokio::test]
+async fn a_cut_answer_is_continued_once_across_processes() {
+    let cut = |text| {
+        ScriptedCall::response(with_finish_reason(
+            text_response(text),
+            FinishReason::Length,
+        ))
+    };
+    let first = Timeline::default();
+    let (client, _) = scripted_client(vec![
+        cut("part one"),
+        ScriptedCall::Failure(ScriptedFailure::terminal(
+            LlmErrorKind::InvalidRequest,
+            "refused",
+        )),
+        cut("part two"),
+        ScriptedCall::response(text_response("the short of it")),
+    ]);
+    let mut agent = build(client, &first).await;
+    let session_id = agent.session().session_id().clone();
+    assert!(agent.prompt("go").await.result.is_err());
+    let held = entries(&first.all());
+
+    let limit = Some(PromptLimit::OutputTokens);
+    assert_eq!(agent.continue_prompt().await.limit, limit, "same process");
+    shut_down(agent).await;
+
+    let record = SessionRecord::from_log(&session_id, held).expect("the log opened the session");
+    let (client, provider) = scripted_client(vec![
+        cut("part two"),
+        ScriptedCall::response(text_response("the short of it")),
+    ]);
+    let mut successor = resume(client, record)
+        .build()
+        .await
+        .expect("the record resumes");
+    let report = successor.continue_prompt().await;
+    assert_eq!(report.limit, limit, "next process");
+    assert_eq!(
+        provider.requests()[1].tool_choice(),
+        Some(&ToolChoice::None)
+    );
+    shut_down(successor).await;
+}
+
+/// The clock is paused, so the time a prompt takes is the time it is allowed.
+/// A time limit is 100 seconds here, and 60 more for the wrap-up.
+#[tokio::test(start_paused = true)]
+async fn a_takeover_has_the_time_the_prompt_had_left() {
+    let (session_id, whole) = log_of_a_missed_wrap_up().await;
+    let after_a_round = after_a_round(&session_id, &whole);
     let wrapping_up =
         SessionRecord::from_log(&session_id, whole).expect("the log opened the session");
     assert_eq!(after_a_round.time_used_ms, Some(30_000));
@@ -531,13 +886,7 @@ async fn a_takeover_has_the_time_the_prompt_had_left() {
 /// A process can stop between running out of time and asking for the wrap-up.
 #[tokio::test]
 async fn a_takeover_without_time_left_asks_for_the_wrap_up_at_once() {
-    let mut record = SessionRecord::new(SessionScope::root(SessionId::new("ses_late")));
-    record.provider = Some("test".into());
-    record.model = Some("model".into());
-    record.messages = vec![StoredMessage::User {
-        content:   "go".into(),
-        timestamp: UNIX_EPOCH,
-    }];
+    let mut record = unanswered("ses_late");
     record.time_used_ms = Some(100_000);
     let (client, provider) =
         scripted_client(vec![ScriptedCall::response(text_response("wrapped up"))]);
@@ -630,6 +979,29 @@ async fn input_that_is_not_committed_leaves_the_limit_in_place() {
     );
     shut_down(agent).await;
 
+    // The rounds the prompt used stand as well, before it has been asked to
+    // wrap up. This agent has run nothing when it refuses the input.
+    let record = after_a_round(&session_id, &whole);
+    assert_eq!(record.wrap_up, None);
+    let used = record.prompt_progress;
+    assert_eq!(
+        used.map(|used| (used.turns, used.tool_rounds)),
+        Some((1, 1))
+    );
+    let (client, _) = scripted_client(vec![ScriptedCall::response(text_response("wrapped up"))]);
+    let mut agent = resume(client, record)
+        .options(CodingAgentOptions::default().with_max_tool_rounds(1))
+        .build()
+        .await
+        .expect("the record resumes");
+    for _ in 0..2 {
+        let refused = agent.prompt(Vec::<ContentPart>::new()).await;
+        assert!(refused.result.is_err());
+        assert_eq!(agent.to_record().prompt_progress, used);
+    }
+    assert_eq!(agent.continue_prompt().await.limit, limit);
+    shut_down(agent).await;
+
     // A process that stops anywhere around the commit of the input. The round
     // it starts from is open, so that is closed first.
     let asked = whole
@@ -667,6 +1039,13 @@ async fn input_that_is_not_committed_leaves_the_limit_in_place() {
             limit.filter(|_| !replaced),
             "stopped at {stop}"
         );
+        if let Some(used) = record.prompt_progress {
+            assert_eq!(
+                used.turns,
+                if replaced { 0 } else { 2 },
+                "stopped at {stop}"
+            );
+        }
     }
     assert!(closed_round, "a stop between the round and the input");
 }

@@ -423,6 +423,9 @@ impl AgentControlHandle {
 
     /// Queues steering for the next model turn and interrupts the current one.
     ///
+    /// A prompt that has reached a limit is not interrupted. Steering that
+    /// comes too late for its wrap-up request stays queued for the next prompt.
+    ///
     /// Returns `false` when the agent is closed. Steering queued while idle is
     /// applied after the next prompt's user message.
     pub fn steer(&self, message: impl Into<UserMessage>) -> bool {
@@ -476,7 +479,8 @@ impl AgentControlHandle {
             return outcome;
         }
         state.paused = false;
-        if interrupt && state.running {
+        // Once the prompt has reached a limit, only its wrap-up answer is left.
+        if interrupt && state.running && state.limit.is_none() {
             state.interrupt_generation = state.interrupt_generation.saturating_add(1);
             state.round_cancel.cancel();
         }

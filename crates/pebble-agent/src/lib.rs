@@ -66,7 +66,7 @@ pub use self::agent::{
 pub use self::control::{
     AgentControlHandle, AgentControlSnapshot, AgentPendingInput, CompletionLease, QueueOutcome,
 };
-pub use self::conversation::{ConversationProjection, RoundProgress};
+pub use self::conversation::{ConversationProjection, PromptProgress, RoundProgress};
 pub use self::error::{AgentBuildError, AgentError, Result};
 pub use self::event::{AgentEvent, EventProjection, FirstOutputKind};
 pub use self::limit::PromptLimit;

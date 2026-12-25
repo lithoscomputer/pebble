@@ -1040,7 +1040,7 @@ async fn an_answer_cut_at_the_output_limit_is_continued_once() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_answer_cut_twice_is_left_as_it_stands() {
+async fn an_answer_cut_twice_wraps_up() {
     let (mut session, provider) = TestSession::answering(vec![
         ScriptedCall::response(with_finish_reason(
             text_response("Part one,"),
@@ -1050,14 +1050,19 @@ async fn an_answer_cut_twice_is_left_as_it_stands() {
             text_response(" part two,"),
             FinishReason::Length,
         )),
-        ScriptedCall::response(text_response("never asked for")),
+        ScriptedCall::response(text_response("the short of it")),
     ]);
     let mut events = session.subscribe();
 
     let answer = session.prompt("Hello").await.expect("the prompt succeeds");
 
-    assert_eq!(answer.as_deref(), Some(" part two,"));
-    assert_eq!(provider.call_count(), 2, "one continuation per prompt");
+    assert_eq!(answer.as_deref(), Some("the short of it"));
+    assert_eq!(session.last_prompt_limit(), Some(PromptLimit::OutputTokens));
+    assert_eq!(
+        provider.call_count(),
+        3,
+        "one continuation, then the wrap-up"
+    );
 
     let published = settled(&mut session, &mut events).await;
     assert_eq!(
@@ -1067,6 +1072,14 @@ async fn an_answer_cut_twice_is_left_as_it_stands() {
         )),
         2,
         "every cut is reported, whether or not it is continued"
+    );
+    assert!(
+        published
+            .iter()
+            .any(|event| matches!(event, CodingEvent::LimitReached {
+                limit: PromptLimit::OutputTokens,
+            })),
+        "{published:?}"
     );
 }
 
