@@ -1217,6 +1217,9 @@ impl CodingRuntime {
                     agent::PromptLimit::OutputTokens => {
                         Error::Interrupted(InterruptReason::OutputLimit)
                     }
+                    agent::PromptLimit::Budget => {
+                        Error::Agent(agent::AgentError::NoWrapUpAnswer { limit })
+                    }
                 };
                 self.check_pump().await?;
                 Err(error)
